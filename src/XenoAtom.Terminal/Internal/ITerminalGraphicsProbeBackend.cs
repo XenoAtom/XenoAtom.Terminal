@@ -10,5 +10,7 @@ internal interface ITerminalGraphicsProbeBackend
 
     bool SupportsVtGraphicsReplies => true;
 
+    Task VtInputReady => Task.CompletedTask;
+
     bool TryWriteGraphicsProbe(string sequence);
 }

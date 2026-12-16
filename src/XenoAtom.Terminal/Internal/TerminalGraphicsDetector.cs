@@ -228,13 +228,15 @@ internal static class TerminalGraphicsDetector
         var kittyConfirmed = reply.KittyReply?.Status == "OK";
         var sixelConfirmed = reply.DeviceAttributesReceived && reply.SupportsSixel;
         var regis = current.SupportsRegis || (reply.DeviceAttributesReceived && reply.SupportsRegis);
-        var addKitty = kittyConfirmed && !current.SupportedProtocols.Contains(TerminalGraphicsProtocol.Kitty);
+        var hadKitty = current.SupportedProtocols.Contains(TerminalGraphicsProtocol.Kitty);
+        var addKitty = kittyConfirmed && !hadKitty;
+        var removeKitty = hadKitty && reply.KittyReply is not null && !kittyConfirmed;
         var addSixel = sixelConfirmed && !current.SupportedProtocols.Contains(TerminalGraphicsProtocol.Sixel);
         var confirmPreferred = current.SupportState != TerminalGraphicsSupportState.Confirmed &&
             (current.PreferredProtocol == TerminalGraphicsProtocol.Kitty && kittyConfirmed ||
              current.PreferredProtocol == TerminalGraphicsProtocol.Sixel && sixelConfirmed);
 
-        if (!addKitty && !addSixel && !confirmPreferred && regis == current.SupportsRegis)
+        if (!addKitty && !removeKitty && !addSixel && !confirmPreferred && regis == current.SupportsRegis)
         {
             return current;
         }
@@ -243,6 +245,10 @@ internal static class TerminalGraphicsDetector
         if (addKitty)
         {
             supported.Add(TerminalGraphicsProtocol.Kitty);
+        }
+        else if (removeKitty)
+        {
+            supported.Remove(TerminalGraphicsProtocol.Kitty);
         }
         if (addSixel)
         {
@@ -253,7 +259,8 @@ internal static class TerminalGraphicsDetector
         var confirmed = preferred == TerminalGraphicsProtocol.Kitty && kittyConfirmed ||
             preferred == TerminalGraphicsProtocol.Sixel && sixelConfirmed ||
             preferred == current.PreferredProtocol && current.SupportState == TerminalGraphicsSupportState.Confirmed;
-        var state = confirmed ? TerminalGraphicsSupportState.Confirmed : current.SupportState;
+        var state = preferred == TerminalGraphicsProtocol.None ? TerminalGraphicsSupportState.Unsupported
+            : confirmed ? TerminalGraphicsSupportState.Confirmed : current.SupportState;
         if (!confirmed && state == TerminalGraphicsSupportState.Confirmed)
         {
             state = TerminalGraphicsSupportState.Heuristic;

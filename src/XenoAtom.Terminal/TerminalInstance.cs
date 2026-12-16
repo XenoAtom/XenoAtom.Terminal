@@ -58,6 +58,9 @@ public sealed partial class TerminalInstance : IDisposable
     private TerminalGraphicsService? _graphics;
     private readonly Lock _graphicsLock = new();
     private GraphicsSnapshot? _graphicsSnapshot;
+    private readonly Lock _discoveryLock = new();
+    private CancellationTokenSource? _discoveryCancellation;
+    private Task? _discovery;
 
     private AnsiStyle _style = AnsiStyle.Default;
     private string? _readLineKillBuffer;
@@ -744,6 +747,7 @@ public sealed partial class TerminalInstance : IDisposable
 
         try
         {
+            StopDiscoveryAsync().GetAwaiter().GetResult();
             _backend?.Dispose();
         }
         catch
@@ -1229,7 +1233,63 @@ public sealed partial class TerminalInstance : IDisposable
         var effectiveOptions = options is null ? CreateDefaultInputOptions() : CopyInputOptions(options);
         NormalizeInputOptions(effectiveOptions);
         Volatile.Write(ref _inputOptions, CopyInputOptions(effectiveOptions));
-        Backend.StartInput(effectiveOptions);
+        var backend = Backend;
+        backend.StartInput(effectiveOptions);
+        if (!Options.Graphics.DiscoverOnInputStart || Options.Graphics.DisableProbing ||
+            backend is not ITerminalGraphicsProbeBackend { SupportsVtGraphicsReplies: true } probeBackend ||
+            !backend.IsInputRunning)
+        {
+            return;
+        }
+
+        lock (_discoveryLock)
+        {
+            if (_discovery is null)
+            {
+                _discoveryCancellation = new CancellationTokenSource();
+                var token = _discoveryCancellation.Token;
+                var ready = probeBackend.VtInputReady;
+                _discovery = Task.Run(() => DiscoverCapabilitiesAsync(ready, token));
+            }
+        }
+    }
+
+    private async Task DiscoverCapabilitiesAsync(Task ready, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ready.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await Graphics.RefreshCapabilitiesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (InvalidOperationException)
+        {
+            // An explicit probe can already own the reply stream.
+        }
+    }
+
+    private async Task StopDiscoveryAsync()
+    {
+        Task? pending;
+        CancellationTokenSource? cancellation;
+        lock (_discoveryLock)
+        {
+            pending = _discovery;
+            cancellation = _discoveryCancellation;
+            _discovery = null;
+            _discoveryCancellation = null;
+        }
+
+        if (cancellation is not null)
+        {
+            using (cancellation)
+            {
+                await cancellation.CancelAsync().ConfigureAwait(false);
+                await pending!.ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>
@@ -1238,6 +1298,7 @@ public sealed partial class TerminalInstance : IDisposable
     /// <param name="cancellationToken">A cancellation token.</param>
     public async Task StopInputAsync(CancellationToken cancellationToken = default)
     {
+        await StopDiscoveryAsync().ConfigureAwait(false);
         await Backend.StopInputAsync(cancellationToken).ConfigureAwait(false);
         Volatile.Write(ref _inputOptions, null);
         lock (_defaultInputQueueLock)
@@ -2133,6 +2194,7 @@ public sealed partial class TerminalInstance : IDisposable
         Terminal.UntrackStandaloneInstance(this);
         try
         {
+            StopDiscoveryAsync().GetAwaiter().GetResult();
             _backend?.Dispose();
         }
         catch

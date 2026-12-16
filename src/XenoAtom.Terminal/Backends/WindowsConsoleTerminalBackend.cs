@@ -1458,6 +1458,9 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
 
     TerminalGraphicsProbeCoordinator ITerminalGraphicsProbeBackend.GraphicsProbeCoordinator => _graphicsProbeCoordinator;
 
+    private Task _vtInputReady = Task.CompletedTask;
+    Task ITerminalGraphicsProbeBackend.VtInputReady => Volatile.Read(ref _vtInputReady);
+
     bool ITerminalGraphicsProbeBackend.SupportsVtGraphicsReplies => _useVtInputDecoder;
 
     /// <inheritdoc />
@@ -1499,7 +1502,10 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
                 _inputOptions = options;
                 UpdateCancelKeyPressHook();
                 _inputCts = new CancellationTokenSource();
-                _inputTask = Task.Run(() => InputLoop(_inputCts.Token), _inputCts.Token);
+                var token = _inputCts.Token;
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref _vtInputReady, ready.Task);
+                _inputTask = Task.Run(() => InputLoop(token, ready), token);
             }
         }
 
@@ -1557,7 +1563,7 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
     /// <inheritdoc />
     public IAsyncEnumerable<TerminalEvent> ReadEventsAsync(CancellationToken cancellationToken) => _events.ReadEventsAsync(cancellationToken);
 
-    private unsafe void InputLoop(CancellationToken cancellationToken)
+    private unsafe void InputLoop(CancellationToken cancellationToken, TaskCompletionSource ready)
     {
         if (IsInvalidHandle(_inputHandle))
         {
@@ -1567,6 +1573,7 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
         PrepareInputMode();
 
         using var vtDecoder = _useVtInputDecoder ? new VtInputDecoder() : null;
+        ready.TrySetResult();
 
         const uint bufferLength = 32;
         var buffer = stackalloc Win32Console.INPUT_RECORD[(int)bufferLength];

@@ -334,6 +334,70 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    public async Task AutomaticDiscovery_DoesNotWaitForReplyAndPublishesOneSnapshot()
+    {
+        using var backend = new InMemoryTerminalBackend();
+        var options = new TerminalOptions();
+        options.Graphics.DiscoverOnInputStart = true;
+        options.Graphics.ProbeTimeout = TimeSpan.FromSeconds(5);
+        using var terminal = new TerminalInstance(backend, options);
+        terminal.StartInput();
+        terminal.StartInput();
+
+        await WaitUntilAsync(() => backend.GetOutText().Contains("\x1b[?2026$p", StringComparison.Ordinal));
+        Assert.IsNull(terminal.Capabilities.VtProbe);
+        Assert.HasCount(1, Regex.Matches(backend.GetOutText(), @"\x1b\[\?2026\$p"));
+        backend.FeedInput("\x1b[?2026;2$y\x1b[?65;3;4c");
+        await WaitUntilAsync(() => terminal.Capabilities.VtProbe is not null);
+        Assert.IsTrue(terminal.Capabilities.SynchronizedOutputSupported);
+        Assert.IsTrue(terminal.Graphics.Capabilities.SupportsRegis);
+        Assert.Contains(TerminalGraphicsProtocol.Sixel, terminal.Graphics.Capabilities.SupportedProtocols);
+    }
+
+    [TestMethod]
+    public async Task RefreshCapabilitiesAsync_ExplicitKittyRejectionRemovesDetectedKitty()
+    {
+        using var output = new StringWriter();
+        var backend = new VirtualTerminalBackend(output, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend);
+        terminal.StartInput();
+        var first = terminal.Graphics.RefreshCapabilitiesAsync();
+        backend.FeedInput($"\x1b_Gi={ReadQueryId(output)};OK\x1b\\\x1b[?64c");
+        Assert.Contains(TerminalGraphicsProtocol.Kitty, (await first).SupportedProtocols);
+
+        output.GetStringBuilder().Clear();
+        var second = terminal.Graphics.RefreshCapabilitiesAsync();
+        backend.FeedInput($"\x1b_Gi={ReadQueryId(output)};ENOTSUP\x1b\\\x1b[?64c");
+        var capabilities = await second;
+        Assert.DoesNotContain(TerminalGraphicsProtocol.Kitty, capabilities.SupportedProtocols);
+        Assert.AreEqual(TerminalGraphicsProtocol.None, capabilities.PreferredProtocol);
+    }
+
+    [TestMethod]
+    public async Task AutomaticDiscovery_StopCancelsPendingQuery()
+    {
+        using var backend = new InMemoryTerminalBackend();
+        var options = new TerminalOptions();
+        options.Graphics.DiscoverOnInputStart = true;
+        options.Graphics.ProbeTimeout = Timeout.InfiniteTimeSpan;
+        using var terminal = new TerminalInstance(backend, options);
+        terminal.StartInput();
+        await WaitUntilAsync(() => backend.GetOutText().Contains("\x1b[?2026$p", StringComparison.Ordinal));
+
+        await terminal.StopInputAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.IsNull(terminal.Capabilities.VtProbe);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        while (!condition())
+        {
+            await Task.Delay(10, timeout.Token);
+        }
+    }
+
+    [TestMethod]
     public async Task QuerySupportAsync_WithoutRunningInput_DoesNotWrite()
     {
         using var output = new StringWriter();

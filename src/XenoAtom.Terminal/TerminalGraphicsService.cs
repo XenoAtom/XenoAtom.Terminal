@@ -65,7 +65,10 @@ public sealed class TerminalGraphicsService
             return null;
         }
 
-        var result = await backend.GraphicsProbeCoordinator.QuerySupportAsync(backend, _terminal.Options.Graphics.ProbeTimeout, cancellationToken).ConfigureAwait(false);
+        ValueTask<TerminalGraphicsProbeResult?> pending = default;
+        _terminal.WriteAtomic((TextWriter _) =>
+            pending = backend.GraphicsProbeCoordinator.QuerySupportAsync(backend, _terminal.Options.Graphics.ProbeTimeout, cancellationToken));
+        var result = await pending.ConfigureAwait(false);
         if (result is { } reply)
         {
             _terminal.UpdateGraphicsCapabilities(reply);

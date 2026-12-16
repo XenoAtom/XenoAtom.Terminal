@@ -1031,6 +1031,9 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
 
     TerminalGraphicsProbeCoordinator ITerminalGraphicsProbeBackend.GraphicsProbeCoordinator => _graphicsProbeCoordinator;
 
+    private Task _vtInputReady = Task.CompletedTask;
+    Task ITerminalGraphicsProbeBackend.VtInputReady => Volatile.Read(ref _vtInputReady);
+
     /// <inheritdoc />
     public bool IsInputRunning
     {
@@ -1062,7 +1065,10 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
                 _inputOptions = options;
                 UpdateCancelKeyPressHook();
                 _inputCts = new CancellationTokenSource();
-                _inputTask = Task.Run(() => InputLoop(_inputCts.Token), _inputCts.Token);
+                var token = _inputCts.Token;
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref _vtInputReady, ready.Task);
+                _inputTask = Task.Run(() => InputLoop(token, ready), token);
             }
         }
 
@@ -1118,7 +1124,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
     /// <inheritdoc />
     public IAsyncEnumerable<TerminalEvent> ReadEventsAsync(CancellationToken cancellationToken) => _events.ReadEventsAsync(cancellationToken);
 
-    private unsafe void InputLoop(CancellationToken cancellationToken)
+    private unsafe void InputLoop(CancellationToken cancellationToken, TaskCompletionSource ready)
     {
         PrepareInputMode();
 
@@ -1133,6 +1139,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
         try
         {
             TryEnableKittyKeyboard(decoder, bytes, chars, cancellationToken);
+            ready.TrySetResult();
 
             while (!cancellationToken.IsCancellationRequested)
             {

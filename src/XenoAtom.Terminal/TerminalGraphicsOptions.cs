@@ -25,6 +25,11 @@ public sealed class TerminalGraphicsOptions
     public bool DisableProbing { get; set; }
 
     /// <summary>
+    /// Gets or sets whether to discover VT capabilities in the background when input starts.
+    /// </summary>
+    public bool DiscoverOnInputStart { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether environment heuristics may enable graphics.
     /// </summary>
     public bool AllowHeuristicEnablement { get; set; } = true;

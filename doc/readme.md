@@ -258,6 +258,11 @@ through a running VT input decoder. Positive replies update both `terminal.Graph
 confirms Kitty support. ReGIS is reported as a capability flag. Missing replies preserve existing
 capabilities, and explicit graphics policy still takes precedence.
 
+Set `TerminalOptions.Graphics.DiscoverOnInputStart` to let a terminal instance schedule this
+refresh in the background when input starts. Discovery waits for input initialization, including
+any keyboard negotiation, before sending the query. Rendering can proceed with the initial
+capabilities, and stopping input cancels a pending discovery.
+
 For access to the individual replies, use
 `await terminal.Graphics.QuerySupportAsync(cancellationToken)` to request primary device attributes
 and a correlated Kitty graphics reply. This also requests DEC private mode 2026. A report that the
