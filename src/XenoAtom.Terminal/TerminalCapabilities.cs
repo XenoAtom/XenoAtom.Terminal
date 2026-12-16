@@ -190,11 +190,18 @@ public sealed class TerminalCapabilities
 
     private TerminalGraphicsCapabilities _graphics = TerminalGraphicsCapabilities.None;
 
-    internal TerminalCapabilities WithProbedCapabilities(TerminalGraphicsCapabilities graphics, bool? synchronizedOutputSupported)
+    /// <summary>
+    /// Gets the accumulated observations from live VT capability queries, when available.
+    /// </summary>
+    public TerminalGraphicsProbeResult? VtProbe { get; private set; }
+
+    internal TerminalCapabilities WithProbedCapabilities(TerminalGraphicsCapabilities graphics, bool? synchronizedOutputSupported,
+        TerminalGraphicsProbeResult? vtProbe)
     {
         var copy = (TerminalCapabilities)MemberwiseClone();
         copy._graphics = graphics;
         copy._synchronizedOutputSupported = synchronizedOutputSupported;
+        copy.VtProbe = vtProbe;
         return copy;
     }
 }

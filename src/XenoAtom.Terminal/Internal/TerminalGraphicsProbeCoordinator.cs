@@ -31,7 +31,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
     public async ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(
         ITerminalGraphicsProbeBackend backend, TimeSpan timeout, CancellationToken cancellationToken, bool synchronizedOutputOnly = false)
     {
-        var imageId = synchronizedOutputOnly ? 0 : 0x40000000 | (Interlocked.Increment(ref s_nextImageId) & 0x3FFFFFFF);
+        var imageId = synchronizedOutputOnly ? 0 : 0x40000000 | (Interlocked.Add(ref s_nextImageId, 8) & 0x3FFFFFF8);
         var request = new SupportRequest(imageId);
         lock (_sync)
         {
@@ -49,7 +49,9 @@ internal sealed class TerminalGraphicsProbeCoordinator
             const string synchronizedOutputQuery = "\x1b[?2026$p";
             var sequence = synchronizedOutputOnly
                 ? synchronizedOutputQuery
-                : FormattableString.Invariant($"\x1b_Gi={request.ImageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\{synchronizedOutputQuery}\x1b[c");
+                : FormattableString.Invariant($"\x1b_Gi={imageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\") +
+                  KittyFeatureQueries.Build(imageId) +
+                  $"{synchronizedOutputQuery}\x1b[16t\x1b[14t\x1b[18t\x1b[>q\x1b[c";
             if (!backend.TryWriteGraphicsProbe(sequence))
             {
                 return null;
@@ -63,7 +65,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
             {
                 lock (_sync)
                 {
-                    return request.Result;
+                    return KittyFeatureQueries.ApplyLegacyIdentity(request.Result);
                 }
             }
         }
@@ -82,6 +84,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
         public TaskCompletionSource<TerminalGraphicsProbeResult> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TerminalGraphicsProbeResult Result { get; set; }
+        public PixelReports Pixels { get; } = new();
     }
 
     public bool TryConsume(AnsiToken token)
@@ -91,18 +94,26 @@ internal sealed class TerminalGraphicsProbeCoordinator
             case AnsiStringControlToken stringControl when AnsiKittyGraphicsSequences.TryParseReply(stringControl, out var kittyReply):
                 lock (_sync)
                 {
-                    if (_supportRequest is { ImageId: > 0 } request && kittyReply.ImageId == request.ImageId)
+                    if (_supportRequest is { ImageId: > 0 } request &&
+                        !request.Result.DeviceAttributesReceived && kittyReply.ImageId is { } id)
                     {
-                        request.Result = request.Result with { KittyReply = kittyReply };
-                        if (request.Result.DeviceAttributesReceived)
+                        if (id == request.ImageId)
                         {
-                            request.Completion.TrySetResult(request.Result);
+                            request.Result = request.Result with { KittyReply = kittyReply };
+                            return true;
                         }
-                        return true;
+
+                        if (id > request.ImageId && id <= request.ImageId + KittyFeatureQueries.Count)
+                        {
+                            request.Result = KittyFeatureQueries.Apply(request.Result, id - request.ImageId, kittyReply);
+                            return true;
+                        }
                     }
                 }
                 LastKittyReply = kittyReply;
                 _diagnostics.Add($"Consumed Kitty graphics reply: {kittyReply.Status}.");
+                return true;
+            case AnsiStringControlToken { Kind: AnsiStringControlKind.Dcs } identity when TryConsumeIdentity(identity.Data):
                 return true;
             case CsiToken { Final: 'c', PrivateMarker: '?' } deviceAttributes
                 when deviceAttributes.Intermediates.Length == 0 && TryConsumeDeviceAttributes(deviceAttributes):
@@ -148,6 +159,25 @@ internal sealed class TerminalGraphicsProbeCoordinator
             }
 
             return null;
+        }
+    }
+
+    private bool TryConsumeIdentity(string data)
+    {
+        if (!data.StartsWith(">|", StringComparison.Ordinal) || data.Length is <= 2 or > 258)
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (_supportRequest is not { ImageId: > 0 } request || request.Result.DeviceAttributesReceived)
+            {
+                return false;
+            }
+
+            request.Result = request.Result with { TerminalIdentity = data[2..] };
+            return true;
         }
     }
 
@@ -201,9 +231,16 @@ internal sealed class TerminalGraphicsProbeCoordinator
                 sixel |= token.Parameters[index] == 4;
                 regis |= token.Parameters[index] == 3;
             }
-            request.Result = result with { DeviceAttributesReceived = true, SupportsSixel = sixel, SupportsRegis = regis };
-            // DA1 is the fence after the Kitty request. Its arrival completes the probe even without a Kitty reply.
-            request.Completion.TrySetResult(request.Result);
+            request.Result = result with
+            {
+                DeviceAttributesReceived = true,
+                DeviceClass = token.Parameters[0],
+                DeviceFeatureCodes = Array.AsReadOnly(token.Parameters.AsSpan(1).ToArray()),
+                SupportsSixel = sixel,
+                SupportsRegis = regis,
+            };
+            // DA1 is the fence for the earlier queries, including unsupported ones that did not reply.
+            request.Completion.TrySetResult(KittyFeatureQueries.ApplyLegacyIdentity(request.Result));
             return true;
         }
     }
@@ -244,8 +281,54 @@ internal sealed class TerminalGraphicsProbeCoordinator
                 return false;
         }
 
+        lock (_sync)
+        {
+            if (_supportRequest is { ImageId: > 0 } request && !request.Result.DeviceAttributesReceived)
+            {
+                request.Pixels.Record(kind, width, height);
+                request.Result = request.Result with { PixelMetrics = request.Pixels.GetMetrics() };
+            }
+        }
+
         UpdatePixelMetrics();
         return true;
+    }
+
+    private sealed class PixelReports
+    {
+        private int _windowWidth, _windowHeight, _cellWidth, _cellHeight, _columns, _rows;
+
+        internal void Record(int kind, int width, int height)
+        {
+            switch (kind)
+            {
+                case 4:
+                    (_windowWidth, _windowHeight) = (width, height);
+                    break;
+                case 6:
+                    (_cellWidth, _cellHeight) = (width, height);
+                    break;
+                case 8:
+                    (_columns, _rows) = (width, height);
+                    break;
+            }
+        }
+
+        internal TerminalPixelMetrics? GetMetrics()
+        {
+            if (_cellWidth == 0 || _cellHeight == 0)
+            {
+                return null;
+            }
+
+            var columns = _columns > 0 ? _columns : _windowWidth / _cellWidth;
+            var rows = _rows > 0 ? _rows : _windowHeight / _cellHeight;
+            var width = _windowWidth > 0 ? _windowWidth : (long)columns * _cellWidth;
+            var height = _windowHeight > 0 ? _windowHeight : (long)rows * _cellHeight;
+            return width <= 0 || height <= 0 || width > int.MaxValue || height > int.MaxValue
+                ? null
+                : new TerminalPixelMetrics((int)width, (int)height, _cellWidth, _cellHeight, columns, rows);
+        }
     }
 
     private void UpdatePixelMetrics()

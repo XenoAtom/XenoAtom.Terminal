@@ -263,6 +263,13 @@ For access to the individual replies, use
 and a correlated Kitty graphics reply. This also requests DEC private mode 2026. A report that the
 mode can be toggled enables synchronized output, and a negative report suppresses its markers.
 A missing mode report preserves the previous capability or the usual private-mode policy.
+The result includes the DA1 class and every feature code, reported pixel geometry and XTVERSION
+identity, and separate masks for known and supported Kitty graphics features. The Kitty queries use
+the protocol's optional feature reporting, with identity-based estimates for older Kitty versions.
+A plain Kitty success reply confirms transmission but leaves optional features unknown. Read the
+accumulated observations through `terminal.Capabilities.VtProbe`. Configured pixel geometry
+continues to take precedence in `terminal.Graphics.Capabilities.PixelMetrics`.
+
 The result distinguishes a DA1 reply from a timeout and
 reports any Kitty reply received before the fence. Keyboard and paste input stays on the normal
 event stream. The probe does not alter the decoder mode or start input. Use

@@ -186,7 +186,8 @@ public sealed partial class TerminalInstance : IDisposable
 
             return ReferenceEquals(snapshot.Backend, backend)
                 ? snapshot.Capabilities
-                : StoreProbedCapabilities(backend, snapshot.Capabilities.Graphics, snapshot.Capabilities.SynchronizedOutputSupported);
+                : StoreProbedCapabilities(backend, snapshot.Capabilities.Graphics, snapshot.Capabilities.SynchronizedOutputSupported,
+                    snapshot.Capabilities.VtProbe);
         }
     }
 
@@ -198,17 +199,40 @@ public sealed partial class TerminalInstance : IDisposable
             var current = _graphicsSnapshot?.Capabilities ?? backend;
             var updated = TerminalGraphicsDetector.ApplyProbeResult(current.Graphics, Options.Graphics, result);
             var synchronizedOutput = result.SynchronizedOutputSupported ?? current.SynchronizedOutputSupported;
-            if (!ReferenceEquals(current.Graphics, updated) || synchronizedOutput != current.SynchronizedOutputSupported)
+            if (Options.Graphics.ForcedPixelMetrics is null && backend.Graphics.PixelMetrics is null &&
+                result.PixelMetrics is { } pixels && updated.PixelMetrics != pixels)
             {
-                StoreProbedCapabilities(backend, updated, synchronizedOutput);
+                updated = updated.WithPixelMetrics(pixels);
+            }
+
+            var previous = current.VtProbe.GetValueOrDefault();
+            var observations = result with
+            {
+                DeviceAttributesReceived = result.DeviceAttributesReceived || previous.DeviceAttributesReceived,
+                DeviceClass = result.DeviceClass ?? previous.DeviceClass,
+                DeviceFeatureCodes = result.DeviceFeatureCodes ?? previous.DeviceFeatureCodes,
+                SupportsSixel = result.DeviceAttributesReceived ? result.SupportsSixel : previous.SupportsSixel,
+                SupportsRegis = result.DeviceAttributesReceived ? result.SupportsRegis : previous.SupportsRegis,
+                KittyReply = result.KittyReply ?? previous.KittyReply,
+                SynchronizedOutputSupported = synchronizedOutput,
+                PixelMetrics = result.PixelMetrics ?? previous.PixelMetrics,
+                TerminalIdentity = result.TerminalIdentity ?? previous.TerminalIdentity,
+                KnownKittyFeatures = result.KnownKittyFeatures | previous.KnownKittyFeatures,
+                SupportedKittyFeatures = result.SupportedKittyFeatures | (previous.SupportedKittyFeatures & ~result.KnownKittyFeatures),
+            };
+            var snapshot = observations == default ? (TerminalGraphicsProbeResult?)null : observations;
+            if (!ReferenceEquals(current.Graphics, updated) || synchronizedOutput != current.SynchronizedOutputSupported ||
+                snapshot != current.VtProbe)
+            {
+                StoreProbedCapabilities(backend, updated, synchronizedOutput, snapshot);
             }
         }
     }
 
     private TerminalCapabilities StoreProbedCapabilities(
-        TerminalCapabilities backend, TerminalGraphicsCapabilities graphics, bool? synchronizedOutputSupported)
+        TerminalCapabilities backend, TerminalGraphicsCapabilities graphics, bool? synchronizedOutputSupported, TerminalGraphicsProbeResult? observations)
     {
-        var capabilities = backend.WithProbedCapabilities(graphics, synchronizedOutputSupported);
+        var capabilities = backend.WithProbedCapabilities(graphics, synchronizedOutputSupported, observations);
         Volatile.Write(ref _graphicsSnapshot, new GraphicsSnapshot(backend, capabilities));
         return capabilities;
     }

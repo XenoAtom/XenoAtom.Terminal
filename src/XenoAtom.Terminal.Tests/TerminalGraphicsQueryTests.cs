@@ -255,6 +255,85 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    public async Task RefreshCapabilitiesAsync_PublishesFullVtProbeSnapshot()
+    {
+        using var output = new StringWriter();
+        var backend = new VirtualTerminalBackend(output, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend);
+        terminal.StartInput();
+        var pending = terminal.Graphics.RefreshCapabilitiesAsync();
+        var id = int.Parse(ReadQueryId(output), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Contains($"\x1b_Ga=q,i={id + 1},e=p", output.ToString());
+        Assert.Contains("\x1b[>q", output.ToString());
+
+        backend.FeedInput($"\x1b_Gi={id};OK\x1b\\\x1b_Gi={id + 1},e=p,C=1,U=1;OK\x1b\\");
+        backend.FeedInput($"\x1b_Gi={id + 2};OK\x1b\\\x1b_Gi={id + 3},e=T,f=100;OK\x1b\\");
+        backend.FeedInput("\x1bP>|Example(1.", isFinalChunk: false);
+        backend.FeedInput("2)\x1b\\\x1b[6;20;10t\x1b[4;480;800t\x1b[8;24;80t\x1b[?65;3;4;314c");
+
+        var graphics = await pending;
+        var probe = terminal.Capabilities.VtProbe;
+        Assert.IsNotNull(probe);
+        Assert.AreEqual(65, probe.Value.DeviceClass);
+        CollectionAssert.AreEqual(new[] { 3, 4, 314 }, probe.Value.DeviceFeatureCodes!.ToArray());
+        Assert.AreEqual("Example(1.2)", probe.Value.TerminalIdentity);
+        Assert.AreEqual(new TerminalPixelMetrics(800, 480, 10, 20, 80, 24), graphics.PixelMetrics);
+        Assert.AreEqual(graphics.PixelMetrics, probe.Value.PixelMetrics);
+        Assert.AreEqual(
+            TerminalKittyGraphicsFeatures.CursorMovementPolicy | TerminalKittyGraphicsFeatures.UnicodePlaceholders |
+            TerminalKittyGraphicsFeatures.Png, probe.Value.SupportedKittyFeatures);
+        Assert.AreEqual(TerminalKittyGraphicsFeatures.None, probe.Value.KnownKittyFeatures & TerminalKittyGraphicsFeatures.RelativePlacements);
+        Assert.AreNotEqual(TerminalKittyGraphicsFeatures.None, probe.Value.KnownKittyFeatures & TerminalKittyGraphicsFeatures.Deflate);
+    }
+
+    [TestMethod]
+    public async Task RefreshCapabilitiesAsync_PartialProbePreservesGeometryOverrideAndEarlierIdentity()
+    {
+        using var output = new StringWriter();
+        var options = new TerminalOptions();
+        options.Graphics.ProbeTimeout = TimeSpan.FromMilliseconds(250);
+        var forced = new TerminalPixelMetrics(800, 480, 10, 20, 80, 24);
+        options.Graphics.ForcedPixelMetrics = forced;
+        var backend = new VirtualTerminalBackend(output, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend, options);
+        terminal.StartInput();
+
+        var initial = terminal.Graphics.RefreshCapabilitiesAsync();
+        backend.FeedInput("\x1bP>|Initial\x1b\\\x1b[?65;4;314c");
+        await initial;
+
+        var partial = terminal.Graphics.RefreshCapabilitiesAsync();
+        backend.FeedInput("\x1b[6;18;9t\x1b[8;24;80t");
+        Assert.AreEqual(forced, (await partial).PixelMetrics);
+        var snapshot = terminal.Capabilities.VtProbe;
+        Assert.IsNotNull(snapshot);
+        Assert.AreEqual("Initial", snapshot.Value.TerminalIdentity);
+        Assert.AreEqual(65, snapshot.Value.DeviceClass);
+        Assert.AreEqual(new TerminalPixelMetrics(720, 432, 9, 18, 80, 24), snapshot.Value.PixelMetrics);
+    }
+
+    [TestMethod]
+    public async Task QuerySupportAsync_LegacyKittyIdentityDoesNotOverrideExplicitFeatureReply()
+    {
+        using var output = new StringWriter();
+        var backend = new VirtualTerminalBackend(output, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend);
+        terminal.StartInput();
+        var pending = terminal.Graphics.QuerySupportAsync();
+        var id = int.Parse(ReadQueryId(output), System.Globalization.CultureInfo.InvariantCulture);
+        backend.FeedInput($"\x1b_Gi={id};OK\x1b\\\x1b_Gi={id + 3},e=T,f=100;OK\x1b\\" +
+            "\x1bP>|kitty(0.31.0)\x1b\\\x1b[?64c");
+
+        var result = await pending;
+        Assert.IsNotNull(result);
+        var supported = result.Value.SupportedKittyFeatures;
+        Assert.AreNotEqual(TerminalKittyGraphicsFeatures.None, supported & TerminalKittyGraphicsFeatures.RelativePlacements);
+        Assert.AreNotEqual(TerminalKittyGraphicsFeatures.None, supported & TerminalKittyGraphicsFeatures.Png);
+        Assert.AreEqual(TerminalKittyGraphicsFeatures.None,
+            supported & (TerminalKittyGraphicsFeatures.Deflate | TerminalKittyGraphicsFeatures.UnicodePlaceholders));
+    }
+
+    [TestMethod]
     public async Task QuerySupportAsync_WithoutRunningInput_DoesNotWrite()
     {
         using var output = new StringWriter();

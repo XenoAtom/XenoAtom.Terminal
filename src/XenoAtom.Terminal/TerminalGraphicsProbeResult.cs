@@ -18,4 +18,22 @@ public readonly record struct TerminalGraphicsProbeResult(
     /// Gets whether DEC private mode 2026 can be toggled, or null if the terminal did not report it.
     /// </summary>
     public bool? SynchronizedOutputSupported { get; init; }
+
+    /// <summary>Gets the first parameter of the primary device attributes reply.</summary>
+    public int? DeviceClass { get; init; }
+
+    /// <summary>Gets all feature codes reported after the device class, including unrecognized codes.</summary>
+    public IReadOnlyList<int>? DeviceFeatureCodes { get; init; }
+
+    /// <summary>Gets the emulator identity reported by XTVERSION, when available.</summary>
+    public string? TerminalIdentity { get; init; }
+
+    /// <summary>Gets the terminal pixel geometry, when available.</summary>
+    public TerminalPixelMetrics? PixelMetrics { get; init; }
+
+    /// <summary>Gets the Kitty features for which support was determined.</summary>
+    public TerminalKittyGraphicsFeatures KnownKittyFeatures { get; init; }
+
+    /// <summary>Gets the Kitty features supported by a feature reply or a recognized legacy Kitty version.</summary>
+    public TerminalKittyGraphicsFeatures SupportedKittyFeatures { get; init; }
 }
