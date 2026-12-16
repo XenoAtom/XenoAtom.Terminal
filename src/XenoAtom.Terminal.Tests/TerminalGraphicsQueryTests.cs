@@ -39,6 +39,28 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    public async Task QuerySupportAsync_HandlesSingleCharacterInputChunks()
+    {
+        using var output = new StringWriter();
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null));
+        terminal.StartInput();
+        var pending = terminal.Graphics.QuerySupportAsync().AsTask();
+        var response = $"\x1b_Gi={ReadQueryId(output)};OK\x1b\\\x1b[?65;1;3;4;314c";
+        var backend = (VirtualTerminalBackend)terminal.Backend;
+        for (var index = 0; index < response.Length; index++)
+        {
+            backend.FeedInput(response.AsSpan(index, 1), isFinalChunk: false);
+        }
+
+        var result = await pending;
+        Assert.IsNotNull(result);
+        Assert.IsTrue(result.Value.DeviceAttributesReceived);
+        Assert.IsTrue(result.Value.SupportsSixel);
+        Assert.IsTrue(result.Value.SupportsRegis);
+        Assert.AreEqual("OK", result.Value.KittyReply?.Status);
+    }
+
+    [TestMethod]
     public async Task QuerySupportAsync_CancellationReleasesTheRequest()
     {
         using var output = new StringWriter();
@@ -88,6 +110,29 @@ public sealed class TerminalGraphicsQueryTests
         using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null));
         Assert.IsNull(await terminal.Graphics.QuerySupportAsync());
         Assert.AreEqual(string.Empty, output.ToString());
+    }
+
+    [TestMethod]
+    public void ReplayStartupInput_ValidatesWholeBatchAndPreservesOrder()
+    {
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(TextWriter.Null, TextWriter.Null));
+        var up = new TerminalKeyEvent { Key = TerminalKey.Up };
+        var down = new TerminalKeyEvent { Key = TerminalKey.Down };
+        var rejected = new TerminalKeyEvent { Key = TerminalKey.Left };
+        Assert.ThrowsExactly<ArgumentNullException>(() => terminal.ReplayStartupInput([rejected, null!]));
+
+        terminal.ReplayStartupInput([up, down]);
+        terminal.StartInput();
+        ((VirtualTerminalBackend)terminal.Backend).FeedInput("\x1b[C");
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => terminal.ReplayStartupInput([up]));
+        Assert.IsTrue(terminal.TryReadEvent(out var first));
+        Assert.AreSame(up, first);
+        Assert.IsTrue(terminal.TryReadEvent(out var second));
+        Assert.AreSame(down, second);
+        Assert.IsTrue(terminal.TryReadEvent(out var live));
+        Assert.AreEqual(TerminalKey.Right, ((TerminalKeyEvent)live).Key);
+        Assert.IsFalse(terminal.TryReadEvent(out _));
     }
 
     private static string ReadQueryId(StringWriter output)
