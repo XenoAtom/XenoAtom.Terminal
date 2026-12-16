@@ -46,7 +46,11 @@ public sealed class TerminalGraphicsService
     /// <summary>
     /// Probes primary device attributes and Kitty graphics through the running VT input decoder.
     /// </summary>
-    /// <remarks>A timeout returns any replies received. Unrelated input remains in the normal event stream.</remarks>
+    /// <remarks>
+    /// A timeout returns any replies received. Unrelated input remains in the normal event stream.
+    /// When no VT input decoder is active, returns <see langword="null"/> without sending a query.
+    /// On Windows, <see cref="TerminalWindowsVtInputDecoderMode.Enabled"/> opts in to VT input.
+    /// </remarks>
     /// <exception cref="InvalidOperationException">A query is already in progress on this backend.</exception>
     /// <exception cref="OperationCanceledException">The caller canceled the query.</exception>
     public ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(CancellationToken cancellationToken = default)
@@ -55,7 +59,7 @@ public sealed class TerminalGraphicsService
         var capabilities = _terminal.Capabilities;
         if (_terminal.Options.Graphics.DisableProbing || !capabilities.AnsiEnabled ||
             capabilities.IsOutputRedirected || capabilities.IsInputRedirected || !_terminal.IsInputRunning ||
-            _terminal.Backend is not ITerminalGraphicsProbeBackend backend)
+            _terminal.Backend is not ITerminalGraphicsProbeBackend { SupportsVtGraphicsReplies: true } backend)
         {
             return ValueTask.FromResult<TerminalGraphicsProbeResult?>(null);
         }

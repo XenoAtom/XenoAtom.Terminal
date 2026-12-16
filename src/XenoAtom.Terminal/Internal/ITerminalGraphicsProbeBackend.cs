@@ -8,5 +8,7 @@ internal interface ITerminalGraphicsProbeBackend
 {
     TerminalGraphicsProbeCoordinator GraphicsProbeCoordinator { get; }
 
+    bool SupportsVtGraphicsReplies => true;
+
     bool TryWriteGraphicsProbe(string sequence);
 }

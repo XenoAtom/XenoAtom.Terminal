@@ -1458,6 +1458,8 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
 
     TerminalGraphicsProbeCoordinator ITerminalGraphicsProbeBackend.GraphicsProbeCoordinator => _graphicsProbeCoordinator;
 
+    bool ITerminalGraphicsProbeBackend.SupportsVtGraphicsReplies => _useVtInputDecoder;
+
     /// <inheritdoc />
     public bool IsInputRunning
     {
