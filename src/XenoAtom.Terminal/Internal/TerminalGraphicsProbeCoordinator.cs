@@ -29,9 +29,10 @@ internal sealed class TerminalGraphicsProbeCoordinator
     private static int s_nextImageId;
 
     public async ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(
-        ITerminalGraphicsProbeBackend backend, TimeSpan timeout, CancellationToken cancellationToken)
+        ITerminalGraphicsProbeBackend backend, TimeSpan timeout, CancellationToken cancellationToken, bool synchronizedOutputOnly = false)
     {
-        var request = new SupportRequest(0x40000000 | (Interlocked.Increment(ref s_nextImageId) & 0x3FFFFFFF));
+        var imageId = synchronizedOutputOnly ? 0 : 0x40000000 | (Interlocked.Increment(ref s_nextImageId) & 0x3FFFFFFF);
+        var request = new SupportRequest(imageId);
         lock (_sync)
         {
             if (_supportRequest is not null)
@@ -45,7 +46,10 @@ internal sealed class TerminalGraphicsProbeCoordinator
         {
             using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutSource.CancelAfter(timeout);
-            var sequence = FormattableString.Invariant($"\x1b_Gi={request.ImageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[?2026$p\x1b[c");
+            const string synchronizedOutputQuery = "\x1b[?2026$p";
+            var sequence = synchronizedOutputOnly
+                ? synchronizedOutputQuery
+                : FormattableString.Invariant($"\x1b_Gi={request.ImageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\{synchronizedOutputQuery}\x1b[c");
             if (!backend.TryWriteGraphicsProbe(sequence))
             {
                 return null;
@@ -87,7 +91,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
             case AnsiStringControlToken stringControl when AnsiKittyGraphicsSequences.TryParseReply(stringControl, out var kittyReply):
                 lock (_sync)
                 {
-                    if (_supportRequest is { } request && kittyReply.ImageId == request.ImageId)
+                    if (_supportRequest is { ImageId: > 0 } request && kittyReply.ImageId == request.ImageId)
                     {
                         request.Result = request.Result with { KittyReply = kittyReply };
                         if (request.Result.DeviceAttributesReceived)
@@ -164,6 +168,10 @@ internal sealed class TerminalGraphicsProbeCoordinator
 
             // Only the set and reset replies indicate a mode we can toggle.
             request.Result = request.Result with { SynchronizedOutputSupported = token.Parameters[1] is 1 or 2 };
+            if (request.ImageId == 0)
+            {
+                request.Completion.TrySetResult(request.Result);
+            }
             return true;
         }
     }
@@ -178,6 +186,10 @@ internal sealed class TerminalGraphicsProbeCoordinator
         lock (_sync)
         {
             if (_supportRequest is not { } request || request.Result.DeviceAttributesReceived)
+            {
+                return false;
+            }
+            if (request.ImageId == 0)
             {
                 return false;
             }

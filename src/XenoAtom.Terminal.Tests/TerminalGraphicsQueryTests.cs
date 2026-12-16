@@ -222,6 +222,39 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    public async Task QuerySynchronizedOutputAsync_OnlySendsModeQueryAndDoesNotWaitForDa1()
+    {
+        using var output = new StringWriter();
+        var options = new TerminalOptions();
+        options.Graphics.DisableProbing = true;
+        var backend = new VirtualTerminalBackend(output, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend, options);
+        terminal.StartInput();
+
+        var pending = terminal.Graphics.QuerySynchronizedOutputAsync();
+        Assert.AreEqual("\x1b[?2026$p", output.ToString());
+        backend.FeedInput("\x1b[?64;4c");
+        Assert.IsFalse(pending.IsCompleted);
+        backend.FeedInput("\x1b[?2026;2$y");
+        Assert.AreEqual((bool?)true, await pending);
+        Assert.IsTrue(terminal.Capabilities.SupportsSynchronizedOutput);
+    }
+
+    [TestMethod]
+    public async Task QuerySynchronizedOutputAsync_TimeoutDoesNotChangeExistingPolicy()
+    {
+        using var output = new StringWriter();
+        var options = new TerminalOptions();
+        options.Graphics.ProbeTimeout = TimeSpan.Zero;
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null), options);
+        terminal.StartInput();
+
+        Assert.IsNull(await terminal.Graphics.QuerySynchronizedOutputAsync());
+        Assert.IsNull(terminal.Capabilities.SynchronizedOutputSupported);
+        Assert.IsTrue(terminal.Capabilities.SupportsSynchronizedOutput);
+    }
+
+    [TestMethod]
     public async Task QuerySupportAsync_WithoutRunningInput_DoesNotWrite()
     {
         using var output = new StringWriter();

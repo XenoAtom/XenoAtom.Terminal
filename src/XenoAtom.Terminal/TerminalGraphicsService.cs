@@ -74,6 +74,33 @@ public sealed class TerminalGraphicsService
     }
 
     /// <summary>
+    /// Queries synchronized output through the running VT decoder without probing image protocols.
+    /// </summary>
+    /// <returns>Whether mode 2026 can be toggled, or null when no valid reply is received.</returns>
+    /// <remarks>This explicit mode query is independent of the image-probing policy.</remarks>
+    /// <exception cref="InvalidOperationException">A query is already in progress on this backend.</exception>
+    /// <exception cref="OperationCanceledException">The caller canceled the query.</exception>
+    public async ValueTask<bool?> QuerySynchronizedOutputAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var capabilities = _terminal.Capabilities;
+        if (!capabilities.AnsiEnabled || !capabilities.SupportsPrivateModes ||
+            capabilities.IsOutputRedirected || capabilities.IsInputRedirected || !_terminal.IsInputRunning ||
+            _terminal.Backend is not ITerminalGraphicsProbeBackend { SupportsVtGraphicsReplies: true } backend)
+        {
+            return null;
+        }
+
+        var result = await backend.GraphicsProbeCoordinator.QuerySupportAsync(
+            backend, _terminal.Options.Graphics.ProbeTimeout, cancellationToken, synchronizedOutputOnly: true).ConfigureAwait(false);
+        if (result is { SynchronizedOutputSupported: not null } reply)
+        {
+            _terminal.UpdateGraphicsCapabilities(reply);
+        }
+        return result?.SynchronizedOutputSupported;
+    }
+
+    /// <summary>
     /// Queries terminal pixel metrics when they are known or when an interactive VT probe can collect them.
     /// </summary>
     /// <param name="cancellationToken">A cancellation token.</param>
