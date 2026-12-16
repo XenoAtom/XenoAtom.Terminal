@@ -44,6 +44,25 @@ public sealed class TerminalGraphicsService
     }
 
     /// <summary>
+    /// Probes primary device attributes and Kitty graphics through the running VT input decoder.
+    /// </summary>
+    /// <remarks>A timeout returns any replies received. Unrelated input remains in the normal event stream.</remarks>
+    /// <exception cref="InvalidOperationException">A query is already in progress on this backend.</exception>
+    /// <exception cref="OperationCanceledException">The caller canceled the query.</exception>
+    public ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var capabilities = _terminal.Capabilities;
+        if (_terminal.Options.Graphics.DisableProbing || !capabilities.AnsiEnabled ||
+            capabilities.IsOutputRedirected || capabilities.IsInputRedirected || !_terminal.IsInputRunning ||
+            _terminal.Backend is not ITerminalGraphicsProbeBackend backend)
+        {
+            return ValueTask.FromResult<TerminalGraphicsProbeResult?>(null);
+        }
+        return backend.GraphicsProbeCoordinator.QuerySupportAsync(backend, _terminal.Options.Graphics.ProbeTimeout, cancellationToken);
+    }
+
+    /// <summary>
     /// Queries terminal pixel metrics when they are known or when an interactive VT probe can collect them.
     /// </summary>
     /// <param name="cancellationToken">A cancellation token.</param>

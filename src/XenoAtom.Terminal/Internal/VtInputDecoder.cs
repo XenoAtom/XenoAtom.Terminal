@@ -34,11 +34,6 @@ internal sealed class VtInputDecoder : IDisposable
 
         foreach (var token in _tokens)
         {
-            if (graphicsProbeCoordinator?.TryConsume(token) == true)
-            {
-                continue;
-            }
-
             if (token is CsiToken csiKeyboardProbe && keyboardProbeCoordinator?.TryConsume(csiKeyboardProbe) == true)
             {
                 continue;
@@ -62,6 +57,11 @@ internal sealed class VtInputDecoder : IDisposable
                 }
 
                 AppendRawToPaste(token);
+                continue;
+            }
+
+            if (graphicsProbeCoordinator?.TryConsume(token) == true)
+            {
                 continue;
             }
 

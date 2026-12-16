@@ -1120,6 +1120,29 @@ public sealed partial class TerminalInstance : IDisposable
     public bool IsInputRunning => Backend.IsInputRunning;
 
     /// <summary>
+    /// Queues events recovered by an exclusive startup probe, in their original order.
+    /// Call before starting input. Readers of the default event stream see these events first.
+    /// </summary>
+    public void ReplayStartupInput(ReadOnlySpan<TerminalEvent> events)
+    {
+        lock (_defaultInputQueueLock)
+        {
+            if (IsInputRunning)
+            {
+                throw new InvalidOperationException("Startup input must be replayed before input starts.");
+            }
+            foreach (var ev in events)
+            {
+                ArgumentNullException.ThrowIfNull(ev);
+            }
+            foreach (var ev in events)
+            {
+                _defaultInputQueue.Enqueue(ev);
+            }
+        }
+    }
+
+    /// <summary>
     /// Starts the input loop (idempotent).
     /// </summary>
     /// <param name="options">Optional input options.</param>

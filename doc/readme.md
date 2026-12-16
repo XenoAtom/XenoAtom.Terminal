@@ -252,6 +252,16 @@ Terminal.WriteAtomic(w =>
 
 ### Terminal graphics and inline images
 
+For terminals with a running VT input decoder, use
+`await terminal.Graphics.QuerySupportAsync(cancellationToken)` to request primary device attributes
+and a correlated Kitty graphics reply. The result distinguishes a DA1 reply from a timeout and
+reports any Kitty reply received before the fence. Keyboard and paste input stays on the normal
+event stream. The probe does not alter the decoder mode or start input. Use
+`QueryPixelMetricsAsync` separately for terminal geometry.
+
+Applications that own an exclusive startup probe can call `terminal.ReplayStartupInput(events)`
+before starting the input reader to preserve captured events in order.
+
 `XenoAtom.Terminal` owns graphics capability detection and diagnostics. It does not decode images itself; direct image output is provided by the optional `XenoAtom.Terminal.Graphics` package.
 
 ```csharp

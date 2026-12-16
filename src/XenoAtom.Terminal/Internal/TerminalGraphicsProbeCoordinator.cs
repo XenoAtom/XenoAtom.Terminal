@@ -25,13 +25,83 @@ internal sealed class TerminalGraphicsProbeCoordinator
 
     public IReadOnlyList<string> Diagnostics => _diagnostics;
 
+    private SupportRequest? _supportRequest;
+    private static int s_nextImageId;
+
+    public async ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(
+        ITerminalGraphicsProbeBackend backend, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var request = new SupportRequest(0x40000000 | (Interlocked.Increment(ref s_nextImageId) & 0x3FFFFFFF));
+        lock (_sync)
+        {
+            if (_supportRequest is not null)
+            {
+                throw new InvalidOperationException("A graphics support query is already active.");
+            }
+            _supportRequest = request;
+        }
+
+        try
+        {
+            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutSource.CancelAfter(timeout);
+            var sequence = FormattableString.Invariant($"\x1b_Gi={request.ImageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+            if (!backend.TryWriteGraphicsProbe(sequence))
+            {
+                return null;
+            }
+
+            try
+            {
+                return await request.Completion.Task.WaitAsync(timeoutSource.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                lock (_sync)
+                {
+                    return request.Result;
+                }
+            }
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                _supportRequest = null;
+            }
+        }
+    }
+
+    private sealed class SupportRequest(int imageId)
+    {
+        public int ImageId { get; } = imageId;
+        public TaskCompletionSource<TerminalGraphicsProbeResult> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TerminalGraphicsProbeResult Result { get; set; }
+    }
+
     public bool TryConsume(AnsiToken token)
     {
         switch (token)
         {
             case AnsiStringControlToken stringControl when AnsiKittyGraphicsSequences.TryParseReply(stringControl, out var kittyReply):
+                lock (_sync)
+                {
+                    if (_supportRequest is { } request && kittyReply.ImageId == request.ImageId)
+                    {
+                        request.Result = request.Result with { KittyReply = kittyReply };
+                        if (request.Result.DeviceAttributesReceived)
+                        {
+                            request.Completion.TrySetResult(request.Result);
+                        }
+                        return true;
+                    }
+                }
                 LastKittyReply = kittyReply;
                 _diagnostics.Add($"Consumed Kitty graphics reply: {kittyReply.Status}.");
+                return true;
+            case CsiToken { Final: 'c', PrivateMarker: '?' } deviceAttributes
+                when deviceAttributes.Intermediates.Length == 0 && TryConsumeDeviceAttributes(deviceAttributes):
                 return true;
             case CsiToken csi when TryConsumePixelMetricReply(csi):
                 return true;
@@ -72,6 +142,34 @@ internal sealed class TerminalGraphicsProbeCoordinator
             }
 
             return null;
+        }
+    }
+
+    private bool TryConsumeDeviceAttributes(CsiToken token)
+    {
+        if (token.Parameters.Length == 0)
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (_supportRequest is not { } request || request.Result.DeviceAttributesReceived)
+            {
+                return false;
+            }
+            var result = request.Result;
+            var sixel = false;
+            var regis = false;
+            for (var index = 1; index < token.Parameters.Length; index++)
+            {
+                sixel |= token.Parameters[index] == 4;
+                regis |= token.Parameters[index] == 3;
+            }
+            request.Result = result with { DeviceAttributesReceived = true, SupportsSixel = sixel, SupportsRegis = regis };
+            // DA1 is the fence after the Kitty request. Its arrival completes the probe even without a Kitty reply.
+            request.Completion.TrySetResult(request.Result);
+            return true;
         }
     }
 
