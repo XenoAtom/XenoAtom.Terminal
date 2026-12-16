@@ -22,7 +22,7 @@ public sealed class TerminalGraphicsService
     }
 
     /// <summary>
-    /// Gets the current graphics capabilities reported by the terminal backend.
+    /// Gets the current graphics capabilities, including confirmed probe results.
     /// </summary>
     public TerminalGraphicsCapabilities Capabilities => _terminal.Capabilities.Graphics;
 
@@ -32,28 +32,29 @@ public sealed class TerminalGraphicsService
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The current graphics capabilities.</returns>
     /// <remarks>
-    /// The core package performs deterministic option/environment detection. Probe replies consumed by the terminal input
-    /// loop are exposed through diagnostics and pixel metrics queries; image decoding and protocol encoding live in the
-    /// optional graphics package.
+    /// Uses the running VT decoder when available. Confirmed protocols are merged into the current capabilities.
+    /// Missing replies leave the existing capabilities intact.
     /// </remarks>
+    /// <exception cref="InvalidOperationException">A query is already in progress on this backend.</exception>
     /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
-    public ValueTask<TerminalGraphicsCapabilities> RefreshCapabilitiesAsync(CancellationToken cancellationToken = default)
+    public async ValueTask<TerminalGraphicsCapabilities> RefreshCapabilitiesAsync(CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        return ValueTask.FromResult(Capabilities);
+        await QuerySupportAsync(cancellationToken).ConfigureAwait(false);
+        return Capabilities;
     }
 
     /// <summary>
     /// Probes primary device attributes and Kitty graphics through the running VT input decoder.
     /// </summary>
     /// <remarks>
-    /// A timeout returns any replies received. Unrelated input remains in the normal event stream.
+    /// A timeout returns any replies received. Positive replies update the current graphics capabilities.
+    /// Unrelated input remains in the normal event stream.
     /// When no VT input decoder is active, returns <see langword="null"/> without sending a query.
     /// On Windows, <see cref="TerminalWindowsVtInputDecoderMode.Enabled"/> opts in to VT input.
     /// </remarks>
     /// <exception cref="InvalidOperationException">A query is already in progress on this backend.</exception>
     /// <exception cref="OperationCanceledException">The caller canceled the query.</exception>
-    public ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(CancellationToken cancellationToken = default)
+    public async ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var capabilities = _terminal.Capabilities;
@@ -61,9 +62,15 @@ public sealed class TerminalGraphicsService
             capabilities.IsOutputRedirected || capabilities.IsInputRedirected || !_terminal.IsInputRunning ||
             _terminal.Backend is not ITerminalGraphicsProbeBackend { SupportsVtGraphicsReplies: true } backend)
         {
-            return ValueTask.FromResult<TerminalGraphicsProbeResult?>(null);
+            return null;
         }
-        return backend.GraphicsProbeCoordinator.QuerySupportAsync(backend, _terminal.Options.Graphics.ProbeTimeout, cancellationToken);
+
+        var result = await backend.GraphicsProbeCoordinator.QuerySupportAsync(backend, _terminal.Options.Graphics.ProbeTimeout, cancellationToken).ConfigureAwait(false);
+        if (result is { } reply)
+        {
+            _terminal.UpdateGraphicsCapabilities(reply);
+        }
+        return result;
     }
 
     /// <summary>

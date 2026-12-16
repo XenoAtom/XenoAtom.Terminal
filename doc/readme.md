@@ -252,7 +252,13 @@ Terminal.WriteAtomic(w =>
 
 ### Terminal graphics and inline images
 
-For terminals with a running VT input decoder, use
+Use `await terminal.Graphics.RefreshCapabilitiesAsync(cancellationToken)` to confirm graphics support
+through a running VT input decoder. Positive replies update both `terminal.Graphics.Capabilities` and
+`terminal.Capabilities.Graphics`. DA1 can advertise Sixel and ReGIS. A matching Kitty success reply
+confirms Kitty support. ReGIS is reported as a capability flag. Missing replies preserve existing
+capabilities, and explicit graphics policy still takes precedence.
+
+For access to the individual replies, use
 `await terminal.Graphics.QuerySupportAsync(cancellationToken)` to request primary device attributes
 and a correlated Kitty graphics reply. The result distinguishes a DA1 reply from a timeout and
 reports any Kitty reply received before the fence. Keyboard and paste input stays on the normal

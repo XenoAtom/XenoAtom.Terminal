@@ -48,6 +48,11 @@ public sealed class TerminalGraphicsCapabilities
     public bool SupportsStaticImages { get; init; }
 
     /// <summary>
+    /// Gets a value indicating whether primary device attributes advertised ReGIS graphics.
+    /// </summary>
+    public bool SupportsRegis { get; init; }
+
+    /// <summary>
     /// Gets a value indicating whether repeated frame updates are expected to be usable.
     /// </summary>
     public bool SupportsRealTimeUpdates { get; init; }

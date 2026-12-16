@@ -104,6 +104,76 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    public async Task RefreshCapabilitiesAsync_PublishesConfirmedProtocolsAndRegis()
+    {
+        using var output = new StringWriter();
+        var options = new TerminalOptions();
+        options.Graphics.ProtocolOrder = [TerminalGraphicsProtocol.Sixel, TerminalGraphicsProtocol.Kitty];
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null), options);
+        terminal.StartInput();
+
+        var pending = terminal.Graphics.RefreshCapabilitiesAsync();
+        var id = ReadQueryId(output);
+        ((VirtualTerminalBackend)terminal.Backend).FeedInput($"\x1b_Gi={id};OK\x1b\\\x1b[?64;3;4c");
+
+        var capabilities = await pending;
+        Assert.AreSame(capabilities, terminal.Graphics.Capabilities);
+        Assert.AreSame(capabilities, terminal.Capabilities.Graphics);
+        CollectionAssert.Contains(capabilities.SupportedProtocols.ToArray(), TerminalGraphicsProtocol.Kitty);
+        CollectionAssert.Contains(capabilities.SupportedProtocols.ToArray(), TerminalGraphicsProtocol.Sixel);
+        Assert.AreEqual(TerminalGraphicsProtocol.Sixel, capabilities.PreferredProtocol);
+        Assert.AreEqual(TerminalGraphicsSupportState.Confirmed, capabilities.SupportState);
+        Assert.IsTrue(capabilities.SupportsRegis);
+        Assert.IsTrue(capabilities.SupportsStaticImages);
+    }
+
+    [TestMethod]
+    public async Task RefreshCapabilitiesAsync_MergesPartialReplyAndPreservesSnapshotOnTimeout()
+    {
+        using var output = new StringWriter();
+        var options = new TerminalOptions();
+        options.Graphics.ProbeTimeout = TimeSpan.FromMilliseconds(250);
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null), options);
+        terminal.StartInput();
+
+        var first = terminal.Graphics.RefreshCapabilitiesAsync();
+        ((VirtualTerminalBackend)terminal.Backend).FeedInput("\x1b[?64;3;4c");
+        var initial = await first;
+
+        output.GetStringBuilder().Clear();
+        var partial = terminal.Graphics.RefreshCapabilitiesAsync();
+        var id = ReadQueryId(output);
+        ((VirtualTerminalBackend)terminal.Backend).FeedInput($"\x1b_Gi={id};OK\x1b\\");
+        var updated = await partial;
+        Assert.IsTrue(updated.SupportsRegis);
+        CollectionAssert.Contains(updated.SupportedProtocols.ToArray(), TerminalGraphicsProtocol.Sixel);
+        CollectionAssert.Contains(updated.SupportedProtocols.ToArray(), TerminalGraphicsProtocol.Kitty);
+        Assert.AreNotSame(initial, updated);
+
+        Assert.AreSame(updated, await terminal.Graphics.RefreshCapabilitiesAsync());
+        Assert.AreSame(updated, terminal.Capabilities.Graphics);
+    }
+
+    [TestMethod]
+    public async Task RefreshCapabilitiesAsync_RespectsAnExplicitProtocolOverride()
+    {
+        using var output = new StringWriter();
+        var options = new TerminalOptions();
+        options.Graphics.PreferredProtocol = TerminalGraphicsProtocol.ITerm2;
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null), options);
+        terminal.StartInput();
+        var initial = terminal.Graphics.Capabilities;
+
+        var pending = terminal.Graphics.RefreshCapabilitiesAsync();
+        var id = ReadQueryId(output);
+        ((VirtualTerminalBackend)terminal.Backend).FeedInput($"\x1b_Gi={id};OK\x1b\\\x1b[?64;3;4c");
+
+        Assert.AreSame(initial, await pending);
+        Assert.AreEqual(TerminalGraphicsProtocol.ITerm2, terminal.Capabilities.Graphics.PreferredProtocol);
+        Assert.AreEqual(TerminalGraphicsSupportState.Forced, terminal.Capabilities.Graphics.SupportState);
+    }
+
+    [TestMethod]
     public async Task QuerySupportAsync_WithoutRunningInput_DoesNotWrite()
     {
         using var output = new StringWriter();

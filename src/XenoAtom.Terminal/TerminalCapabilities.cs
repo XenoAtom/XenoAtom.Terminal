@@ -165,5 +165,18 @@ public sealed class TerminalCapabilities
     /// <summary>
     /// Gets detected terminal graphics capabilities.
     /// </summary>
-    public TerminalGraphicsCapabilities Graphics { get; init; } = TerminalGraphicsCapabilities.None;
+    public TerminalGraphicsCapabilities Graphics
+    {
+        get => _graphics;
+        init => _graphics = value;
+    }
+
+    private TerminalGraphicsCapabilities _graphics = TerminalGraphicsCapabilities.None;
+
+    internal TerminalCapabilities WithGraphics(TerminalGraphicsCapabilities graphics)
+    {
+        var copy = (TerminalCapabilities)MemberwiseClone();
+        copy._graphics = graphics;
+        return copy;
+    }
 }

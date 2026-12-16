@@ -56,6 +56,8 @@ public sealed partial class TerminalInstance : IDisposable
     private readonly TerminalClipboard _clipboard;
     private readonly TextReader _in;
     private TerminalGraphicsService? _graphics;
+    private readonly Lock _graphicsLock = new();
+    private GraphicsSnapshot? _graphicsSnapshot;
 
     private AnsiStyle _style = AnsiStyle.Default;
     private string? _readLineKillBuffer;
@@ -158,7 +160,56 @@ public sealed partial class TerminalInstance : IDisposable
     /// <summary>
     /// Gets the detected terminal capabilities as reported by the backend.
     /// </summary>
-    public TerminalCapabilities Capabilities => Backend.Capabilities;
+    public TerminalCapabilities Capabilities
+    {
+        get
+        {
+            var backend = Backend.Capabilities;
+            var snapshot = Volatile.Read(ref _graphicsSnapshot);
+            return snapshot is null ? backend :
+                ReferenceEquals(snapshot.Backend, backend) ? snapshot.Capabilities :
+                GetUpdatedCapabilities();
+        }
+    }
+
+    private sealed record GraphicsSnapshot(TerminalCapabilities Backend, TerminalCapabilities Capabilities);
+
+    private TerminalCapabilities GetUpdatedCapabilities()
+    {
+        lock (_graphicsLock)
+        {
+            var backend = Backend.Capabilities;
+            if (_graphicsSnapshot is not { } snapshot)
+            {
+                return backend;
+            }
+
+            return ReferenceEquals(snapshot.Backend, backend)
+                ? snapshot.Capabilities
+                : StoreGraphicsCapabilities(backend, snapshot.Capabilities.Graphics);
+        }
+    }
+
+    internal void UpdateGraphicsCapabilities(TerminalGraphicsProbeResult result)
+    {
+        lock (_graphicsLock)
+        {
+            var backend = Backend.Capabilities;
+            var current = _graphicsSnapshot?.Capabilities.Graphics ?? backend.Graphics;
+            var updated = TerminalGraphicsDetector.ApplyProbeResult(current, Options.Graphics, result);
+            if (!ReferenceEquals(current, updated))
+            {
+                StoreGraphicsCapabilities(backend, updated);
+            }
+        }
+    }
+
+    private TerminalCapabilities StoreGraphicsCapabilities(TerminalCapabilities backend, TerminalGraphicsCapabilities graphics)
+    {
+        var capabilities = backend.WithGraphics(graphics);
+        Volatile.Write(ref _graphicsSnapshot, new GraphicsSnapshot(backend, capabilities));
+        return capabilities;
+    }
 
     /// <summary>
     /// Gets a value indicating whether the terminal appears interactive (not redirected).
@@ -676,6 +727,7 @@ public sealed partial class TerminalInstance : IDisposable
 
         _isInitialized = false;
         _backend = null;
+        Volatile.Write(ref _graphicsSnapshot, null);
         _options = null;
         _rawOut = null;
         _rawError = null;
