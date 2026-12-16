@@ -11,8 +11,6 @@ namespace XenoAtom.Terminal;
 /// </summary>
 public sealed class TerminalGraphicsService
 {
-    private const string PixelMetricsProbeSequence = "\x1b[14t\x1b[16t\x1b[18t";
-
     private readonly TerminalInstance _terminal;
 
     internal TerminalGraphicsService(TerminalInstance terminal)
@@ -58,17 +56,14 @@ public sealed class TerminalGraphicsService
     {
         cancellationToken.ThrowIfCancellationRequested();
         var capabilities = _terminal.Capabilities;
-        if (_terminal.Options.Graphics.DisableProbing || !capabilities.AnsiEnabled ||
+        if (TerminalGraphicsDetector.IsProbingDisabled(_terminal.Options.Graphics) || !capabilities.AnsiEnabled ||
             capabilities.IsOutputRedirected || capabilities.IsInputRedirected || !_terminal.IsInputRunning ||
             _terminal.Backend is not ITerminalGraphicsProbeBackend { SupportsVtGraphicsReplies: true } backend)
         {
             return null;
         }
 
-        ValueTask<TerminalGraphicsProbeResult?> pending = default;
-        _terminal.WriteAtomic((TextWriter _) =>
-            pending = backend.GraphicsProbeCoordinator.QuerySupportAsync(backend, _terminal.Options.Graphics.ProbeTimeout, cancellationToken));
-        var result = await pending.ConfigureAwait(false);
+        var result = await _terminal.SendGraphicsProbeAsync(backend, cancellationToken).ConfigureAwait(false);
         if (result is { } reply)
         {
             _terminal.UpdateGraphicsCapabilities(reply);
@@ -87,15 +82,14 @@ public sealed class TerminalGraphicsService
     {
         cancellationToken.ThrowIfCancellationRequested();
         var capabilities = _terminal.Capabilities;
-        if (!capabilities.AnsiEnabled || !capabilities.SupportsPrivateModes ||
+        if (TerminalGraphicsDetector.IsProbingDisabledByEnvironment() || !capabilities.AnsiEnabled || !capabilities.SupportsPrivateModes ||
             capabilities.IsOutputRedirected || capabilities.IsInputRedirected || !_terminal.IsInputRunning ||
             _terminal.Backend is not ITerminalGraphicsProbeBackend { SupportsVtGraphicsReplies: true } backend)
         {
             return null;
         }
 
-        var result = await backend.GraphicsProbeCoordinator.QuerySupportAsync(
-            backend, _terminal.Options.Graphics.ProbeTimeout, cancellationToken, synchronizedOutputOnly: true).ConfigureAwait(false);
+        var result = await _terminal.SendGraphicsProbeAsync(backend, cancellationToken, synchronizedOutputOnly: true).ConfigureAwait(false);
         if (result is { SynchronizedOutputSupported: not null } reply)
         {
             _terminal.UpdateGraphicsCapabilities(reply);
@@ -118,11 +112,11 @@ public sealed class TerminalGraphicsService
         }
 
         var terminalCapabilities = _terminal.Capabilities;
-        if (_terminal.Options.Graphics.DisableProbing
+        if (TerminalGraphicsDetector.IsProbingDisabled(_terminal.Options.Graphics)
             || !terminalCapabilities.AnsiEnabled
             || terminalCapabilities.IsOutputRedirected
             || terminalCapabilities.IsInputRedirected
-            || _terminal.Backend is not ITerminalGraphicsProbeBackend probeBackend)
+            || _terminal.Backend is not ITerminalGraphicsProbeBackend { SupportsVtGraphicsReplies: true } probeBackend)
         {
             return null;
         }
@@ -137,13 +131,11 @@ public sealed class TerminalGraphicsService
             _terminal.StartInput();
         }
 
-        var timeout = _terminal.Options.Graphics.ProbeTimeout;
-        var pendingMetrics = probeBackend.GraphicsProbeCoordinator.WaitForPixelMetricsAsync(timeout, cancellationToken);
-        if (!probeBackend.TryWriteGraphicsProbe(PixelMetricsProbeSequence))
+        var result = await _terminal.SendGraphicsProbeAsync(probeBackend, cancellationToken, pixelMetricsOnly: true).ConfigureAwait(false);
+        if (result is { PixelMetrics: not null } reply)
         {
-            return null;
+            _terminal.UpdateGraphicsCapabilities(reply);
         }
-
-        return await pendingMetrics.ConfigureAwait(false);
+        return result?.PixelMetrics;
     }
 }

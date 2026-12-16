@@ -35,6 +35,15 @@ internal static class TerminalGraphicsDetector
         "XENOATOM_TERMINAL_CELL_SIZE",
     ];
 
+    internal static bool IsProbingDisabled(TerminalGraphicsOptions options) =>
+        Environment.GetEnvironmentVariable("XENOATOM_TERMINAL_GRAPHICS_PROBING") is { } value && TryParseBool(value, out var enabled)
+            ? !enabled
+            : options.DisableProbing;
+
+    internal static bool IsProbingDisabledByEnvironment() =>
+        Environment.GetEnvironmentVariable("XENOATOM_TERMINAL_GRAPHICS_PROBING") is { } value &&
+        TryParseBool(value, out var enabled) && !enabled;
+
     public static IReadOnlyDictionary<string, string?> CaptureEnvironment()
     {
         var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);

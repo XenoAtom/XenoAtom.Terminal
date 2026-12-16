@@ -11,13 +11,9 @@ internal sealed class TerminalGraphicsProbeCoordinator
 {
     private readonly object _sync = new();
     private readonly List<string> _diagnostics = new(4);
-    private int? _windowPixelWidth;
-    private int? _windowPixelHeight;
-    private int? _cellPixelWidth;
-    private int? _cellPixelHeight;
-    private int? _columns;
-    private int? _rows;
-    private TaskCompletionSource<TerminalPixelMetrics>? _pixelMetricsRequest;
+    private PixelReports _pixelReports;
+    private bool _awaitingLateDa1;
+    private IReadOnlyList<int>? _lastDeviceFeatureCodes;
 
     public AnsiKittyGraphicsReply? LastKittyReply { get; private set; }
 
@@ -29,30 +25,61 @@ internal sealed class TerminalGraphicsProbeCoordinator
     private static int s_nextImageId;
 
     public async ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(
-        ITerminalGraphicsProbeBackend backend, TimeSpan timeout, CancellationToken cancellationToken, bool synchronizedOutputOnly = false)
+        ITerminalGraphicsProbeBackend backend, TimeSpan timeout, CancellationToken cancellationToken,
+        bool synchronizedOutputOnly = false, bool pixelMetricsOnly = false)
     {
-        var imageId = synchronizedOutputOnly ? 0 : 0x40000000 | (Interlocked.Add(ref s_nextImageId, 8) & 0x3FFFFFF8);
-        var request = new SupportRequest(imageId);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        SupportRequest request;
+        Task<TerminalGraphicsProbeResult>? shared = null;
         lock (_sync)
         {
-            if (_supportRequest is not null)
+            if (_supportRequest is { } active)
             {
-                throw new InvalidOperationException("A graphics support query is already active.");
+                if (!pixelMetricsOnly || !active.RequestsPixels)
+                {
+                    throw new InvalidOperationException("A graphics support query is already active.");
+                }
+                shared = active.Completion.Task;
+                request = active;
             }
-            _supportRequest = request;
+            else
+            {
+                var full = !synchronizedOutputOnly && !pixelMetricsOnly;
+                if (full && _awaitingLateDa1)
+                {
+                    // DA1 is untagged. Do not let a reply to the expired batch fence a new one.
+                    return null;
+                }
+                var imageId = full ? 0x40000000 | (Interlocked.Add(ref s_nextImageId, 8) & 0x3FFFFFF8) : 0;
+                request = new SupportRequest(imageId, pixelMetricsOnly);
+                if (request.RequestsPixels)
+                {
+                    _pixelReports = default;
+                }
+                _supportRequest = request;
+            }
         }
 
+        if (shared is not null)
+        {
+            return await shared.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var sent = false;
         try
         {
             using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutSource.CancelAfter(timeout);
             const string synchronizedOutputQuery = "\x1b[?2026$p";
-            var sequence = synchronizedOutputOnly
-                ? synchronizedOutputQuery
-                : FormattableString.Invariant($"\x1b_Gi={imageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\") +
-                  KittyFeatureQueries.Build(imageId) +
-                  $"{synchronizedOutputQuery}\x1b[16t\x1b[14t\x1b[18t\x1b[>q\x1b[c";
-            if (!backend.TryWriteGraphicsProbe(sequence))
+            const string pixelQuery = "\x1b[14t\x1b[16t\x1b[18t";
+            var sequence = synchronizedOutputOnly ? synchronizedOutputQuery
+                : pixelMetricsOnly ? pixelQuery
+                : FormattableString.Invariant($"\x1b_Gi={request.ImageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\") +
+                  KittyFeatureQueries.Build(request.ImageId) +
+                  $"{synchronizedOutputQuery}{pixelQuery}\x1b[>q\x1b[c";
+            sent = backend.TryWriteGraphicsProbe(sequence);
+            if (!sent)
             {
                 return null;
             }
@@ -73,20 +100,22 @@ internal sealed class TerminalGraphicsProbeCoordinator
         {
             lock (_sync)
             {
+                _awaitingLateDa1 |= sent && request.ImageId > 0 && !request.Result.DeviceAttributesReceived;
+                request.Completion.TrySetResult(request.Result);
                 _supportRequest = null;
             }
         }
     }
 
-    private sealed class SupportRequest(int imageId)
+    private sealed class SupportRequest(int imageId, bool pixelMetricsOnly)
     {
         public int ImageId { get; } = imageId;
+        public bool PixelMetricsOnly { get; } = pixelMetricsOnly;
+        public bool RequestsPixels => ImageId > 0 || PixelMetricsOnly;
         public TaskCompletionSource<TerminalGraphicsProbeResult> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TerminalGraphicsProbeResult Result { get; set; }
-        public PixelReports Pixels { get; } = new();
     }
-
     public bool TryConsume(AnsiToken token)
     {
         switch (token)
@@ -127,41 +156,6 @@ internal sealed class TerminalGraphicsProbeCoordinator
         }
     }
 
-    public async ValueTask<TerminalPixelMetrics?> WaitForPixelMetricsAsync(TimeSpan timeout, CancellationToken cancellationToken)
-    {
-        TaskCompletionSource<TerminalPixelMetrics> request;
-        lock (_sync)
-        {
-            if (LastPixelMetrics is { } metrics)
-            {
-                return metrics;
-            }
-
-            _pixelMetricsRequest?.TrySetCanceled(CancellationToken.None);
-            request = new TaskCompletionSource<TerminalPixelMetrics>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _pixelMetricsRequest = request;
-        }
-
-        using var timeoutCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCancellation.CancelAfter(timeout);
-        try
-        {
-            return await request.Task.WaitAsync(timeoutCancellation.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            lock (_sync)
-            {
-                if (ReferenceEquals(_pixelMetricsRequest, request))
-                {
-                    _pixelMetricsRequest = null;
-                }
-            }
-
-            return null;
-        }
-    }
-
     private bool TryConsumeIdentity(string data)
     {
         if (!data.StartsWith(">|", StringComparison.Ordinal) || data.Length is <= 2 or > 258)
@@ -196,6 +190,11 @@ internal sealed class TerminalGraphicsProbeCoordinator
                 return false;
             }
 
+            if (request.PixelMetricsOnly)
+            {
+                return false;
+            }
+
             // Only the set and reset replies indicate a mode we can toggle.
             request.Result = request.Result with { SynchronizedOutputSupported = token.Parameters[1] is 1 or 2 };
             if (request.ImageId == 0)
@@ -215,6 +214,12 @@ internal sealed class TerminalGraphicsProbeCoordinator
 
         lock (_sync)
         {
+            if (_awaitingLateDa1)
+            {
+                _awaitingLateDa1 = false;
+                return true;
+            }
+
             if (_supportRequest is not { } request || request.Result.DeviceAttributesReceived)
             {
                 return false;
@@ -235,7 +240,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
             {
                 DeviceAttributesReceived = true,
                 DeviceClass = token.Parameters[0],
-                DeviceFeatureCodes = Array.AsReadOnly(token.Parameters.AsSpan(1).ToArray()),
+                DeviceFeatureCodes = GetDeviceFeatureCodes(token.Parameters.AsSpan(1)),
                 SupportsSixel = sixel,
                 SupportsRegis = regis,
             };
@@ -245,58 +250,57 @@ internal sealed class TerminalGraphicsProbeCoordinator
         }
     }
 
+    private IReadOnlyList<int> GetDeviceFeatureCodes(ReadOnlySpan<int> codes)
+    {
+        if (_lastDeviceFeatureCodes is { } previous && previous.Count == codes.Length)
+        {
+            var index = 0;
+            while (index < codes.Length && previous[index] == codes[index])
+            {
+                index++;
+            }
+            if (index == codes.Length)
+            {
+                return previous;
+            }
+        }
+
+        return _lastDeviceFeatureCodes = Array.AsReadOnly(codes.ToArray());
+    }
+
     private bool TryConsumePixelMetricReply(CsiToken token)
     {
-        if (token.Final != 't' || token.PrivateMarker is not null || token.Intermediates.Length != 0 || token.Parameters.Length < 3)
+        if (token.Final != 't' || token.PrivateMarker is not null || token.Intermediates.Length != 0 ||
+            token.Parameters.Length < 3 || token.Parameters[0] is not (4 or 6 or 8) ||
+            token.Parameters[1] <= 0 || token.Parameters[2] <= 0)
         {
             return false;
-        }
-
-        var kind = token.Parameters[0];
-        var height = token.Parameters[1];
-        var width = token.Parameters[2];
-        if (height <= 0 || width <= 0)
-        {
-            return false;
-        }
-
-        switch (kind)
-        {
-            case 4:
-                _windowPixelWidth = width;
-                _windowPixelHeight = height;
-                _diagnostics.Add($"Consumed window pixel size reply: {width}x{height}.");
-                break;
-            case 6:
-                _cellPixelWidth = width;
-                _cellPixelHeight = height;
-                _diagnostics.Add($"Consumed cell pixel size reply: {width}x{height}.");
-                break;
-            case 8:
-                _columns = width;
-                _rows = height;
-                _diagnostics.Add($"Consumed text area size reply: {width}x{height} cells.");
-                break;
-            default:
-                return false;
         }
 
         lock (_sync)
         {
-            if (_supportRequest is { ImageId: > 0 } request && !request.Result.DeviceAttributesReceived)
+            _pixelReports.Record(token.Parameters[0], token.Parameters[2], token.Parameters[1]);
+            if (_pixelReports.GetMetrics() is { } metrics)
             {
-                request.Pixels.Record(kind, width, height);
-                request.Result = request.Result with { PixelMetrics = request.Pixels.GetMetrics() };
+                LastPixelMetrics = metrics;
+                if (_supportRequest is { RequestsPixels: true } request && !request.Result.DeviceAttributesReceived)
+                {
+                    request.Result = request.Result with { PixelMetrics = metrics };
+                    if (request.PixelMetricsOnly && _pixelReports.HasAllReports)
+                    {
+                        request.Completion.TrySetResult(request.Result);
+                    }
+                }
             }
         }
-
-        UpdatePixelMetrics();
         return true;
     }
 
-    private sealed class PixelReports
+    private struct PixelReports
     {
         private int _windowWidth, _windowHeight, _cellWidth, _cellHeight, _columns, _rows;
+
+        internal readonly bool HasAllReports => _windowWidth > 0 && _cellWidth > 0 && _columns > 0;
 
         internal void Record(int kind, int width, int height)
         {
@@ -314,44 +318,22 @@ internal sealed class TerminalGraphicsProbeCoordinator
             }
         }
 
-        internal TerminalPixelMetrics? GetMetrics()
+        internal readonly TerminalPixelMetrics? GetMetrics()
         {
-            if (_cellWidth == 0 || _cellHeight == 0)
+            var cellWidth = _cellWidth > 0 ? _cellWidth : _columns > 0 ? _windowWidth / _columns : 0;
+            var cellHeight = _cellHeight > 0 ? _cellHeight : _rows > 0 ? _windowHeight / _rows : 0;
+            if (cellWidth == 0 || cellHeight == 0)
             {
                 return null;
             }
 
-            var columns = _columns > 0 ? _columns : _windowWidth / _cellWidth;
-            var rows = _rows > 0 ? _rows : _windowHeight / _cellHeight;
-            var width = _windowWidth > 0 ? _windowWidth : (long)columns * _cellWidth;
-            var height = _windowHeight > 0 ? _windowHeight : (long)rows * _cellHeight;
-            return width <= 0 || height <= 0 || width > int.MaxValue || height > int.MaxValue
+            var columns = _columns > 0 ? _columns : _windowWidth / cellWidth;
+            var rows = _rows > 0 ? _rows : _windowHeight / cellHeight;
+            var width = _windowWidth > 0 ? _windowWidth : (long)columns * cellWidth;
+            var height = _windowHeight > 0 ? _windowHeight : (long)rows * cellHeight;
+            return columns <= 0 || rows <= 0 || width > int.MaxValue || height > int.MaxValue
                 ? null
-                : new TerminalPixelMetrics((int)width, (int)height, _cellWidth, _cellHeight, columns, rows);
+                : new TerminalPixelMetrics((int)width, (int)height, cellWidth, cellHeight, columns, rows);
         }
-    }
-
-    private void UpdatePixelMetrics()
-    {
-        if (_cellPixelWidth is not { } cellWidth || _cellPixelHeight is not { } cellHeight)
-        {
-            return;
-        }
-
-        var columns = _columns ?? (_windowPixelWidth.HasValue ? _windowPixelWidth.Value / cellWidth : 0);
-        var rows = _rows ?? (_windowPixelHeight.HasValue ? _windowPixelHeight.Value / cellHeight : 0);
-        var windowPixelWidth = _windowPixelWidth ?? (columns * cellWidth);
-        var windowPixelHeight = _windowPixelHeight ?? (rows * cellHeight);
-        var metrics = new TerminalPixelMetrics(windowPixelWidth, windowPixelHeight, cellWidth, cellHeight, columns, rows);
-        TaskCompletionSource<TerminalPixelMetrics>? request = null;
-
-        lock (_sync)
-        {
-            LastPixelMetrics = metrics;
-            request = _pixelMetricsRequest;
-            _pixelMetricsRequest = null;
-        }
-
-        request?.TrySetResult(metrics);
     }
 }

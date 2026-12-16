@@ -72,6 +72,8 @@ public sealed class TerminalGraphicsQueryTests
         cancellation.Cancel();
         await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await canceled);
 
+        Assert.IsNull(await terminal.Graphics.QuerySupportAsync(), "A late DA1 must be drained before a new batch.");
+        ((VirtualTerminalBackend)terminal.Backend).FeedInput("\x1b[?65;4c");
         var pending = terminal.Graphics.QuerySupportAsync().AsTask();
         ((VirtualTerminalBackend)terminal.Backend).FeedInput("\x1b[?64c");
         var result = await pending;
@@ -79,6 +81,32 @@ public sealed class TerminalGraphicsQueryTests
         Assert.IsTrue(result.Value.DeviceAttributesReceived);
         Assert.IsFalse(result.Value.SupportsSixel);
         Assert.IsNull(result.Value.KittyReply);
+    }
+
+    [TestMethod]
+    public async Task QuerySupportAsync_DrainsLateDa1BeforeAllowingRetry()
+    {
+        using var output = new StringWriter();
+        var options = new TerminalOptions();
+        options.Graphics.ProbeTimeout = TimeSpan.Zero;
+        var backend = new VirtualTerminalBackend(output, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend, options);
+        terminal.StartInput();
+
+        var expired = await terminal.Graphics.QuerySupportAsync();
+        Assert.AreEqual(false, expired?.DeviceAttributesReceived);
+        var length = output.GetStringBuilder().Length;
+        Assert.IsNull(await terminal.Graphics.QuerySupportAsync());
+        Assert.AreEqual(length, output.GetStringBuilder().Length);
+        backend.FeedInput("\x1b[?64;4c");
+        Assert.IsNull(terminal.Capabilities.VtProbe);
+
+        options.Graphics.ProbeTimeout = TimeSpan.FromSeconds(3);
+        var retry = terminal.Graphics.QuerySupportAsync();
+        backend.FeedInput("\x1b[?65;3c");
+        var result = await retry;
+        Assert.AreEqual(65, result?.DeviceClass);
+        Assert.AreEqual(false, result?.SupportsSixel);
     }
 
     [TestMethod]
@@ -395,6 +423,89 @@ public sealed class TerminalGraphicsQueryTests
         {
             await Task.Delay(10, timeout.Token);
         }
+    }
+
+    [TestMethod]
+    public async Task PixelQueries_WaitForUsableGeometryAndShareTheRequest()
+    {
+        using var output = new StringWriter();
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null));
+        terminal.StartInput();
+        var backend = (VirtualTerminalBackend)terminal.Backend;
+        var first = terminal.Graphics.QueryPixelMetricsAsync();
+        var second = terminal.Graphics.QueryPixelMetricsAsync();
+        Assert.AreEqual("\x1b[14t\x1b[16t\x1b[18t", output.ToString());
+
+        backend.FeedInput("\x1b[6;20;10t");
+        Assert.IsFalse(first.IsCompleted);
+        backend.FeedInput("\x1b[4;480;800t\x1b[8;24;80t");
+        var expected = new TerminalPixelMetrics(800, 480, 10, 20, 80, 24);
+        Assert.AreEqual(expected, await first);
+        Assert.AreEqual(expected, await second);
+    }
+
+    [TestMethod]
+    public async Task QuerySupportAsync_InfersGeometryAndReusesEquivalentSnapshot()
+    {
+        using var output = new StringWriter();
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null));
+        terminal.StartInput();
+        var backend = (VirtualTerminalBackend)terminal.Backend;
+
+        for (var index = 0; index < 2; index++)
+        {
+            output.GetStringBuilder().Clear();
+            var before = terminal.Capabilities;
+            var pending = terminal.Graphics.QuerySupportAsync();
+            backend.FeedInput($"\x1b_Gi={ReadQueryId(output)};OK\x1b\\\x1b[4;480;800t\x1b[8;24;80t\x1b[?65;4;314c");
+            Assert.AreEqual(new TerminalPixelMetrics(800, 480, 10, 20, 80, 24), (await pending)?.PixelMetrics);
+            if (index == 1)
+            {
+                Assert.AreSame(before, terminal.Capabilities);
+            }
+        }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public async Task ProbeEnvironmentOverride_DisablesAllActiveQueries()
+    {
+        const string key = "XENOATOM_TERMINAL_GRAPHICS_PROBING";
+        var previous = Environment.GetEnvironmentVariable(key);
+        try
+        {
+            Environment.SetEnvironmentVariable(key, "0");
+            using var output = new StringWriter();
+            var options = new TerminalOptions();
+            options.Graphics.DiscoverOnInputStart = true;
+            using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null), options);
+            terminal.StartInput();
+            Assert.IsNull(await terminal.Graphics.QuerySupportAsync());
+            Assert.IsNull(await terminal.Graphics.QuerySynchronizedOutputAsync());
+            Assert.IsNull(await terminal.Graphics.QueryPixelMetricsAsync());
+            await terminal.StopInputAsync();
+            Assert.AreEqual("", output.ToString());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(key, previous);
+        }
+    }
+
+    [TestMethod]
+    public async Task StopInputFromAtomicWrite_CancelsDiscoveryWaitingForOutputLock()
+    {
+        using var backend = new InMemoryTerminalBackend();
+        var options = new TerminalOptions();
+        options.Graphics.DiscoverOnInputStart = true;
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => options.Graphics.ProbeTimeout = TimeSpan.FromMilliseconds(-2));
+        using var terminal = new TerminalInstance(backend, options);
+        await Task.Run(() => terminal.WriteAtomic((TextWriter _) =>
+        {
+            terminal.StartInput();
+            terminal.StopInputAsync().GetAwaiter().GetResult();
+        })).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.IsFalse(terminal.IsInputRunning);
     }
 
     [TestMethod]

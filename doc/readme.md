@@ -268,6 +268,11 @@ For access to the individual replies, use
 and a correlated Kitty graphics reply. This also requests DEC private mode 2026. A report that the
 mode can be toggled enables synchronized output, and a negative report suppresses its markers.
 A missing mode report preserves the previous capability or the usual private-mode policy.
+The environment probing switch applies to automatic and explicit queries. After a full batch
+times out without DA1, subsequent full batches are skipped until that untagged reply is drained.
+Standalone pixel queries share a pending geometry request when possible. Cell size alone does
+not produce a geometry snapshot. Window dimensions and text rows and columns can establish
+cell size if the terminal omits the cell-size reply.
 The result includes the DA1 class and every feature code, reported pixel geometry and XTVERSION
 identity, and separate masks for known and supported Kitty graphics features. The Kitty queries use
 the protocol's optional feature reporting, with identity-based estimates for older Kitty versions.

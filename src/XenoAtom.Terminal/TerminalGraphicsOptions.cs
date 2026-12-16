@@ -42,7 +42,21 @@ public sealed class TerminalGraphicsOptions
     /// <summary>
     /// Gets or sets the timeout budget for active probes.
     /// </summary>
-    public TimeSpan ProbeTimeout { get; set; } = TimeSpan.FromMilliseconds(250);
+    public TimeSpan ProbeTimeout
+    {
+        get => _probeTimeout;
+        set
+        {
+            if (value != Timeout.InfiniteTimeSpan &&
+                (value < TimeSpan.Zero || value.TotalMilliseconds > uint.MaxValue - 1))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value));
+            }
+            _probeTimeout = value;
+        }
+    }
+
+    private TimeSpan _probeTimeout = TimeSpan.FromMilliseconds(250);
 
     /// <summary>
     /// Gets or sets forced pixel metrics to use instead of probing or environment-derived metrics.
