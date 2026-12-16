@@ -54,6 +54,23 @@ public sealed class TerminalCapabilities
     public bool SupportsPrivateModes { get; init; }
 
     /// <summary>
+    /// Gets whether DEC private mode 2026 can be toggled, or null until confirmed by a reply.
+    /// </summary>
+    public bool? SynchronizedOutputSupported
+    {
+        get => _synchronizedOutputSupported;
+        init => _synchronizedOutputSupported = value;
+    }
+
+    /// <summary>
+    /// Gets whether to emit synchronized output markers, falling back to the private-mode policy
+    /// when the terminal has not reported support.
+    /// </summary>
+    public bool SupportsSynchronizedOutput => SupportsPrivateModes && SynchronizedOutputSupported != false;
+
+    private bool? _synchronizedOutputSupported;
+
+    /// <summary>
     /// Gets a value indicating whether raw/cbreak input modes are supported.
     /// </summary>
     public bool SupportsRawMode { get; init; }
@@ -173,10 +190,11 @@ public sealed class TerminalCapabilities
 
     private TerminalGraphicsCapabilities _graphics = TerminalGraphicsCapabilities.None;
 
-    internal TerminalCapabilities WithGraphics(TerminalGraphicsCapabilities graphics)
+    internal TerminalCapabilities WithProbedCapabilities(TerminalGraphicsCapabilities graphics, bool? synchronizedOutputSupported)
     {
         var copy = (TerminalCapabilities)MemberwiseClone();
         copy._graphics = graphics;
+        copy._synchronizedOutputSupported = synchronizedOutputSupported;
         return copy;
     }
 }

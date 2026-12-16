@@ -174,6 +174,54 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    [DataRow(0, false)]
+    [DataRow(1, true)]
+    [DataRow(2, true)]
+    [DataRow(3, false)]
+    [DataRow(4, false)]
+    public async Task RefreshCapabilitiesAsync_UsesSynchronizedOutputModeReport(int status, bool supported)
+    {
+        using var output = new StringWriter();
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null));
+        terminal.StartInput();
+        Assert.IsNull(terminal.Capabilities.SynchronizedOutputSupported);
+
+        var pending = terminal.Graphics.RefreshCapabilitiesAsync();
+        Assert.Contains("\x1b[?2026$p", output.ToString());
+        var backend = (VirtualTerminalBackend)terminal.Backend;
+        backend.FeedInput($"\x1b[?2026;{status}$", isFinalChunk: false);
+        backend.FeedInput("y\x1b[?64c");
+        await pending;
+
+        Assert.AreEqual((bool?)supported, terminal.Capabilities.SynchronizedOutputSupported);
+        Assert.AreEqual(supported, terminal.Capabilities.SupportsSynchronizedOutput);
+        output.GetStringBuilder().Clear();
+        terminal.PrivateMode(2026, enabled: true);
+        terminal.PrivateMode(2026, enabled: false);
+        Assert.AreEqual(supported ? "\x1b[?2026h\x1b[?2026l" : "", output.ToString());
+    }
+
+    [TestMethod]
+    public async Task RefreshCapabilitiesAsync_MissingModeReplyKeepsPreviousSupport()
+    {
+        using var output = new StringWriter();
+        var options = new TerminalOptions();
+        options.Graphics.ProbeTimeout = TimeSpan.FromMilliseconds(250);
+        using var terminal = new TerminalInstance(new VirtualTerminalBackend(output, TextWriter.Null), options);
+        terminal.StartInput();
+        var backend = (VirtualTerminalBackend)terminal.Backend;
+
+        var first = terminal.Graphics.RefreshCapabilitiesAsync();
+        backend.FeedInput("\x1b[?2026;0$y\x1b[?64c");
+        await first;
+
+        var next = terminal.Graphics.RefreshCapabilitiesAsync();
+        backend.FeedInput("\x1b[?2027;1$y");
+        await next;
+        Assert.AreEqual((bool?)false, terminal.Capabilities.SynchronizedOutputSupported);
+    }
+
+    [TestMethod]
     public async Task QuerySupportAsync_WithoutRunningInput_DoesNotWrite()
     {
         using var output = new StringWriter();

@@ -186,7 +186,7 @@ public sealed partial class TerminalInstance : IDisposable
 
             return ReferenceEquals(snapshot.Backend, backend)
                 ? snapshot.Capabilities
-                : StoreGraphicsCapabilities(backend, snapshot.Capabilities.Graphics);
+                : StoreProbedCapabilities(backend, snapshot.Capabilities.Graphics, snapshot.Capabilities.SynchronizedOutputSupported);
         }
     }
 
@@ -195,18 +195,20 @@ public sealed partial class TerminalInstance : IDisposable
         lock (_graphicsLock)
         {
             var backend = Backend.Capabilities;
-            var current = _graphicsSnapshot?.Capabilities.Graphics ?? backend.Graphics;
-            var updated = TerminalGraphicsDetector.ApplyProbeResult(current, Options.Graphics, result);
-            if (!ReferenceEquals(current, updated))
+            var current = _graphicsSnapshot?.Capabilities ?? backend;
+            var updated = TerminalGraphicsDetector.ApplyProbeResult(current.Graphics, Options.Graphics, result);
+            var synchronizedOutput = result.SynchronizedOutputSupported ?? current.SynchronizedOutputSupported;
+            if (!ReferenceEquals(current.Graphics, updated) || synchronizedOutput != current.SynchronizedOutputSupported)
             {
-                StoreGraphicsCapabilities(backend, updated);
+                StoreProbedCapabilities(backend, updated, synchronizedOutput);
             }
         }
     }
 
-    private TerminalCapabilities StoreGraphicsCapabilities(TerminalCapabilities backend, TerminalGraphicsCapabilities graphics)
+    private TerminalCapabilities StoreProbedCapabilities(
+        TerminalCapabilities backend, TerminalGraphicsCapabilities graphics, bool? synchronizedOutputSupported)
     {
-        var capabilities = backend.WithGraphics(graphics);
+        var capabilities = backend.WithProbedCapabilities(graphics, synchronizedOutputSupported);
         Volatile.Write(ref _graphicsSnapshot, new GraphicsSnapshot(backend, capabilities));
         return capabilities;
     }

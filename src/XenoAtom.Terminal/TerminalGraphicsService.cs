@@ -44,7 +44,7 @@ public sealed class TerminalGraphicsService
     }
 
     /// <summary>
-    /// Probes primary device attributes and Kitty graphics through the running VT input decoder.
+    /// Probes primary device attributes, Kitty graphics, and synchronized output through the running VT input decoder.
     /// </summary>
     /// <remarks>
     /// A timeout returns any replies received. Positive replies update the current graphics capabilities.

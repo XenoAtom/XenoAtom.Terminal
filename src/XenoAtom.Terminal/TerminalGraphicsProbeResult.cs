@@ -12,4 +12,10 @@ namespace XenoAtom.Terminal;
 /// <param name="SupportsRegis">Whether primary device attributes advertised ReGIS.</param>
 /// <param name="KittyReply">The correlated Kitty graphics reply, if received.</param>
 public readonly record struct TerminalGraphicsProbeResult(
-    bool DeviceAttributesReceived, bool SupportsSixel, bool SupportsRegis, AnsiKittyGraphicsReply? KittyReply);
+    bool DeviceAttributesReceived, bool SupportsSixel, bool SupportsRegis, AnsiKittyGraphicsReply? KittyReply)
+{
+    /// <summary>
+    /// Gets whether DEC private mode 2026 can be toggled, or null if the terminal did not report it.
+    /// </summary>
+    public bool? SynchronizedOutputSupported { get; init; }
+}

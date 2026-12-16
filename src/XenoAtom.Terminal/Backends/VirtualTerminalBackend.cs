@@ -387,6 +387,7 @@ public class VirtualTerminalBackend : ITerminalBackend, ITerminalGraphicsProbeBa
             SupportsMouse = _baseCapabilities.SupportsMouse,
             SupportsBracketedPaste = _baseCapabilities.SupportsBracketedPaste,
             SupportsPrivateModes = ansiEnabled && !_baseCapabilities.IsOutputRedirected && _baseCapabilities.SupportsPrivateModes,
+            SynchronizedOutputSupported = _baseCapabilities.SynchronizedOutputSupported,
             SupportsRawMode = _baseCapabilities.SupportsRawMode,
             SupportsCursorPositionGet = _baseCapabilities.SupportsCursorPositionGet,
             SupportsCursorPositionSet = _baseCapabilities.SupportsCursorPositionSet,

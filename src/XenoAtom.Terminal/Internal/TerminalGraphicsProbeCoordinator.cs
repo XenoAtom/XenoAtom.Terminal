@@ -45,7 +45,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
         {
             using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutSource.CancelAfter(timeout);
-            var sequence = FormattableString.Invariant($"\x1b_Gi={request.ImageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+            var sequence = FormattableString.Invariant($"\x1b_Gi={request.ImageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[?2026$p\x1b[c");
             if (!backend.TryWriteGraphicsProbe(sequence))
             {
                 return null;
@@ -103,6 +103,8 @@ internal sealed class TerminalGraphicsProbeCoordinator
             case CsiToken { Final: 'c', PrivateMarker: '?' } deviceAttributes
                 when deviceAttributes.Intermediates.Length == 0 && TryConsumeDeviceAttributes(deviceAttributes):
                 return true;
+            case CsiToken { Final: 'y', PrivateMarker: '?' } modeReport when TryConsumeSynchronizedOutput(modeReport):
+                return true;
             case CsiToken csi when TryConsumePixelMetricReply(csi):
                 return true;
             default:
@@ -142,6 +144,27 @@ internal sealed class TerminalGraphicsProbeCoordinator
             }
 
             return null;
+        }
+    }
+
+    private bool TryConsumeSynchronizedOutput(CsiToken token)
+    {
+        if (token.Intermediates != "$" || token.Parameters.Length != 2 || token.Parameters[0] != 2026 ||
+            token.Parameters[1] is < 0 or > 4)
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (_supportRequest is not { } request || request.Result.DeviceAttributesReceived)
+            {
+                return false;
+            }
+
+            // Only the set and reset replies indicate a mode we can toggle.
+            request.Result = request.Result with { SynchronizedOutputSupported = token.Parameters[1] is 1 or 2 };
+            return true;
         }
     }
 

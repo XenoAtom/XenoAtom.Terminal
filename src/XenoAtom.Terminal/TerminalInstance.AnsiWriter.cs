@@ -403,6 +403,11 @@ public sealed partial class TerminalInstance
     /// <inheritdoc cref="AnsiWriter.PrivateMode(int,bool)"/>
     public TerminalInstance PrivateMode(int mode, bool enabled)
     {
+        if (mode == 2026 && !Capabilities.SupportsSynchronizedOutput)
+        {
+            return this;
+        }
+
         lock (_outputLock) { _writerUnsafe!.PrivateMode(mode, enabled); }
         return this;
     }

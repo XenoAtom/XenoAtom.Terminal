@@ -260,7 +260,10 @@ capabilities, and explicit graphics policy still takes precedence.
 
 For access to the individual replies, use
 `await terminal.Graphics.QuerySupportAsync(cancellationToken)` to request primary device attributes
-and a correlated Kitty graphics reply. The result distinguishes a DA1 reply from a timeout and
+and a correlated Kitty graphics reply. This also requests DEC private mode 2026. A report that the
+mode can be toggled enables synchronized output, and a negative report suppresses its markers.
+A missing mode report preserves the previous capability or the usual private-mode policy.
+The result distinguishes a DA1 reply from a timeout and
 reports any Kitty reply received before the fence. Keyboard and paste input stays on the normal
 event stream. The probe does not alter the decoder mode or start input. Use
 `QueryPixelMetricsAsync` separately for terminal geometry.
