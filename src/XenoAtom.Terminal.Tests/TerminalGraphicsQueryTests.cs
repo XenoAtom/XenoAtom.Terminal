@@ -547,12 +547,17 @@ public sealed class TerminalGraphicsQueryTests
         using var backend = new InMemoryTerminalBackend();
         var options = new TerminalOptions();
         options.Graphics.DiscoverOnInputStart = true;
+        options.Graphics.ProbeTimeout = Timeout.InfiniteTimeSpan;
         using var terminal = new TerminalInstance(backend, options);
         terminal.StartInput();
         await WaitUntilAsync(() => backend.GetOutText().Contains("\x1b[?2026$p", StringComparison.Ordinal));
-        var full = terminal.Graphics.QuerySupportAsync();
-        var mode = terminal.Graphics.QuerySynchronizedOutputAsync();
-        var pixels = terminal.Graphics.QueryPixelMetricsAsync();
+        // Seeing the query text does not guarantee that the background writer
+        // has released the output lock. Synchronize before joining the batch.
+        terminal.WriteAtomic((TextWriter _) => { });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var full = terminal.Graphics.QuerySupportAsync(timeout.Token);
+        var mode = terminal.Graphics.QuerySynchronizedOutputAsync(timeout.Token);
+        var pixels = terminal.Graphics.QueryPixelMetricsAsync(timeout.Token);
         backend.FeedInput("\x1b[?2026;2$y\x1b[4;480;800t\x1b[8;24;80t\x1b[?64c");
         Assert.IsTrue((await full)?.DeviceAttributesReceived);
         Assert.IsTrue(await mode);
