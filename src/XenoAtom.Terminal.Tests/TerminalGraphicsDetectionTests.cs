@@ -223,7 +223,7 @@ public class TerminalGraphicsDetectionTests
         var metrics = await Terminal.Graphics.QueryPixelMetricsAsync();
 
         Assert.IsNull(metrics);
-        Assert.AreEqual("\u001b[14t\u001b[16t\u001b[18t", output.ToString());
+        Assert.AreEqual("\u001b[14t\u001b[16t\u001b[18t\u001b[c", output.ToString());
     }
 
     [TestMethod]

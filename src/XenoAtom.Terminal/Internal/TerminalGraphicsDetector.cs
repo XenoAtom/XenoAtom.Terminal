@@ -235,6 +235,8 @@ internal static class TerminalGraphicsDetector
 
         // A missing reply is inconclusive. Keep capabilities discovered through earlier probes or heuristics.
         var kittyConfirmed = reply.KittyReply?.Status == "OK";
+        // DA1 is used additively for Sixel: absent features leave environment
+        // heuristics in place, while an explicit Kitty error can revoke Kitty support.
         var sixelConfirmed = reply.DeviceAttributesReceived && reply.SupportsSixel;
         var regis = current.SupportsRegis || (reply.DeviceAttributesReceived && reply.SupportsRegis);
         var hadKitty = current.SupportedProtocols.Contains(TerminalGraphicsProtocol.Kitty);

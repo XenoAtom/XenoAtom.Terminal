@@ -401,6 +401,7 @@ public sealed partial class TerminalInstance
     }
 
     /// <inheritdoc cref="AnsiWriter.PrivateMode(int,bool)"/>
+    /// <remarks>Mode 2026 is suppressed when synchronized output is known to be unavailable.</remarks>
     public TerminalInstance PrivateMode(int mode, bool enabled)
     {
         if (mode == 2026 && !Capabilities.SupportsSynchronizedOutput)

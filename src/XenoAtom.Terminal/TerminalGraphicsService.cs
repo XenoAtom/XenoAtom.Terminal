@@ -31,9 +31,9 @@ public sealed class TerminalGraphicsService
     /// <returns>The current graphics capabilities.</returns>
     /// <remarks>
     /// Uses the running VT decoder when available. Confirmed protocols are merged into the current capabilities.
-    /// Missing replies leave the existing capabilities intact.
+    /// Missing replies on timeout leave existing capabilities intact. DA1 without a mode 2026 reply confirms that synchronized output is unavailable.
+    /// Compatible concurrent probes share a batch. Cancellation stops only the caller's wait.
     /// </remarks>
-    /// <exception cref="InvalidOperationException">A query is already in progress on this backend.</exception>
     /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
     public async ValueTask<TerminalGraphicsCapabilities> RefreshCapabilitiesAsync(CancellationToken cancellationToken = default)
     {
@@ -44,13 +44,15 @@ public sealed class TerminalGraphicsService
     /// <summary>
     /// Probes primary device attributes, Kitty graphics, and synchronized output through the running VT input decoder.
     /// </summary>
+    /// <param name="cancellationToken">A token that cancels the caller's wait.</param>
+    /// <returns>The collected replies, which may be empty or partial on timeout, or null when no batch is started or input stops.</returns>
     /// <remarks>
     /// A timeout returns any replies received. Positive replies update the current graphics capabilities.
     /// Unrelated input remains in the normal event stream.
     /// When no VT input decoder is active, returns <see langword="null"/> without sending a query.
     /// On Windows, <see cref="TerminalWindowsVtInputDecoderMode.Enabled"/> opts in to VT input.
+    /// Compatible concurrent probes share a batch. Cancellation stops only the caller's wait.
     /// </remarks>
-    /// <exception cref="InvalidOperationException">A query is already in progress on this backend.</exception>
     /// <exception cref="OperationCanceledException">The caller canceled the query.</exception>
     public async ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(CancellationToken cancellationToken = default)
     {
@@ -63,20 +65,15 @@ public sealed class TerminalGraphicsService
             return null;
         }
 
-        var result = await _terminal.SendGraphicsProbeAsync(backend, cancellationToken).ConfigureAwait(false);
-        if (result is { } reply)
-        {
-            _terminal.UpdateGraphicsCapabilities(reply);
-        }
-        return result;
+        return await _terminal.SendGraphicsProbeAsync(backend, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Queries synchronized output through the running VT decoder without probing image protocols.
     /// </summary>
-    /// <returns>Whether mode 2026 can be toggled, or null when no valid reply is received.</returns>
-    /// <remarks>This explicit mode query is independent of the image-probing policy.</remarks>
-    /// <exception cref="InvalidOperationException">A query is already in progress on this backend.</exception>
+    /// <param name="cancellationToken">A token that cancels the caller's wait.</param>
+    /// <returns>Whether mode 2026 can be toggled, or null when the decoder or probe is unavailable or no mode support could be determined.</returns>
+    /// <remarks>This explicit mode query is independent of the image-probing policy. Compatible concurrent probes share a batch. Cancellation stops only the caller's wait.</remarks>
     /// <exception cref="OperationCanceledException">The caller canceled the query.</exception>
     public async ValueTask<bool?> QuerySynchronizedOutputAsync(CancellationToken cancellationToken = default)
     {
@@ -89,11 +86,7 @@ public sealed class TerminalGraphicsService
             return null;
         }
 
-        var result = await _terminal.SendGraphicsProbeAsync(backend, cancellationToken, synchronizedOutputOnly: true).ConfigureAwait(false);
-        if (result is { SynchronizedOutputSupported: not null } reply)
-        {
-            _terminal.UpdateGraphicsCapabilities(reply);
-        }
+        var result = await _terminal.SendGraphicsProbeAsync(backend, cancellationToken, TerminalProbeKind.SynchronizedOutput).ConfigureAwait(false);
         return result?.SynchronizedOutputSupported;
     }
 
@@ -106,7 +99,7 @@ public sealed class TerminalGraphicsService
     public async ValueTask<TerminalPixelMetrics?> QueryPixelMetricsAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (Capabilities.PixelMetrics is { } metrics)
+        if (_terminal.GetGraphicsCapabilitiesForPixelQuery().PixelMetrics is { } metrics)
         {
             return metrics;
         }
@@ -131,11 +124,7 @@ public sealed class TerminalGraphicsService
             _terminal.StartInput();
         }
 
-        var result = await _terminal.SendGraphicsProbeAsync(probeBackend, cancellationToken, pixelMetricsOnly: true).ConfigureAwait(false);
-        if (result is { PixelMetrics: not null } reply)
-        {
-            _terminal.UpdateGraphicsCapabilities(reply);
-        }
+        var result = await _terminal.SendGraphicsProbeAsync(probeBackend, cancellationToken, TerminalProbeKind.PixelMetrics).ConfigureAwait(false);
         return result?.PixelMetrics;
     }
 }

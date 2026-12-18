@@ -118,7 +118,7 @@ public sealed class TerminalGraphicsCapabilities
 
     private TerminalPixelMetrics? _pixelMetrics;
 
-    internal TerminalGraphicsCapabilities WithPixelMetrics(TerminalPixelMetrics metrics)
+    internal TerminalGraphicsCapabilities WithPixelMetrics(TerminalPixelMetrics? metrics)
     {
         var copy = (TerminalGraphicsCapabilities)MemberwiseClone();
         copy._pixelMetrics = metrics;

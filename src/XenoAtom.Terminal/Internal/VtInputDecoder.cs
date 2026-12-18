@@ -34,17 +34,6 @@ internal sealed class VtInputDecoder : IDisposable
 
         foreach (var token in _tokens)
         {
-            if (token is CsiToken csiKeyboardProbe && keyboardProbeCoordinator?.TryConsume(csiKeyboardProbe) == true)
-            {
-                continue;
-            }
-
-            if (token is CsiToken csiReport
-                && csiReport.TryGetCursorPositionReport(out var cursorPosition)
-                && cursorPositionReport?.Invoke(cursorPosition) == true)
-            {
-                continue;
-            }
 
             if (_isInPaste)
             {
@@ -57,6 +46,18 @@ internal sealed class VtInputDecoder : IDisposable
                 }
 
                 AppendRawToPaste(token);
+                continue;
+            }
+
+            if (token is CsiToken csiKeyboardProbe && keyboardProbeCoordinator?.TryConsume(csiKeyboardProbe) == true)
+            {
+                continue;
+            }
+
+            if (token is CsiToken csiReport
+                && csiReport.TryGetCursorPositionReport(out var cursorPosition)
+                && cursorPositionReport?.Invoke(cursorPosition) == true)
+            {
                 continue;
             }
 

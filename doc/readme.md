@@ -261,17 +261,21 @@ capabilities, and explicit graphics policy still takes precedence.
 Set `TerminalOptions.Graphics.DiscoverOnInputStart` to let a terminal instance schedule this
 refresh in the background when input starts. Discovery waits for input initialization, including
 any keyboard negotiation, before sending the query. Rendering can proceed with the initial
-capabilities, and stopping input cancels a pending discovery.
+capabilities, and stopping input cancels a pending discovery. On Unix, a valid late Kitty
+keyboard reply can enable extended keys after the initial keyboard probe has timed out.
 
 For access to the individual replies, use
 `await terminal.Graphics.QuerySupportAsync(cancellationToken)` to request primary device attributes
 and a correlated Kitty graphics reply. This also requests DEC private mode 2026. A report that the
 mode can be toggled enables synchronized output, and a negative report suppresses its markers.
-A missing mode report preserves the previous capability or the usual private-mode policy.
-The environment probing switch applies to automatic and explicit queries. After a full batch
-times out without DA1, subsequent full batches are skipped until that untagged reply is drained.
-Standalone pixel queries share a pending geometry request when possible. Cell size alone does
-not produce a geometry snapshot. Window dimensions and text rows and columns can establish
+If DA1 arrives without a mode report, synchronized output is considered unsupported. If the
+query times out without either reply, the previous capability or usual private-mode policy is preserved.
+The environment probing switch applies to automatic and explicit queries. All probe batches end
+with DA1. After a batch times out without DA1, subsequent batches are skipped until the untagged
+reply is drained. Compatible concurrent queries share a batch, and other queries wait for the
+active probe to finish. Canceling a caller cancels its wait independently of the shared probe.
+The probe timeout bounds readiness, output access and reply collection. A query waiting for output belongs to the input session that requested it. Input shutdown waits for any in-flight probe write, and a native restart waits for the previous worker to restore its terminal modes.
+Cell size alone does not produce a geometry snapshot. Window dimensions and text rows and columns can establish
 cell size if the terminal omits the cell-size reply.
 The result includes the DA1 class and every feature code, reported pixel geometry and XTVERSION
 identity, and separate masks for known and supported Kitty graphics features. The Kitty queries use
@@ -279,6 +283,8 @@ the protocol's optional feature reporting, with identity-based estimates for old
 A plain Kitty success reply confirms transmission but leaves optional features unknown. Read the
 accumulated observations through `terminal.Capabilities.VtProbe`. Configured pixel geometry
 continues to take precedence in `terminal.Graphics.Capabilities.PixelMetrics`.
+
+Probed geometry is invalidated on resize, including when a resize occurs while a probe is pending. The next pixel query can refresh the geometry.
 
 The result distinguishes a DA1 reply from a timeout and
 reports any Kitty reply received before the fence. Keyboard and paste input stays on the normal

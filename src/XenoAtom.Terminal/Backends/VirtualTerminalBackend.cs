@@ -542,7 +542,11 @@ public class VirtualTerminalBackend : ITerminalBackend, ITerminalGraphicsProbeBa
         {
             // Like the real backends, a StartInput while running only updates the options used to decode input.
             _inputOptions = options;
-            IsInputRunning = true;
+            if (!IsInputRunning)
+            {
+                _graphicsProbeCoordinator.BeginInput();
+                IsInputRunning = true;
+            }
         }
     }
 
@@ -553,6 +557,7 @@ public class VirtualTerminalBackend : ITerminalBackend, ITerminalGraphicsProbeBa
         lock (_inputLock)
         {
             IsInputRunning = false;
+            _graphicsProbeCoordinator.EndInput();
             if (_inputDecoder is not null)
             {
                 // The real backends flush pending partial sequences when their input loop ends; the next
@@ -632,24 +637,25 @@ public class VirtualTerminalBackend : ITerminalBackend, ITerminalGraphicsProbeBa
     public IAsyncEnumerable<TerminalEvent> ReadEventsAsync(CancellationToken cancellationToken) => _events.ReadEventsAsync(cancellationToken);
 
 
-    bool ITerminalGraphicsProbeBackend.TryWriteGraphicsProbe(string sequence)
+    TerminalProbeWriteResult ITerminalGraphicsProbeBackend.WriteGraphicsProbe(string sequence)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(sequence);
         if (!Capabilities.AnsiEnabled || Capabilities.IsOutputRedirected || Capabilities.IsInputRedirected)
         {
-            return false;
+            return TerminalProbeWriteResult.NotSent;
         }
 
         try
         {
             _out.Write(sequence);
             _out.Flush();
-            return true;
+            return TerminalProbeWriteResult.Sent;
         }
         catch
         {
-            return false;
+            // Write or Flush can throw after delivering some or all of the query.
+            return TerminalProbeWriteResult.Uncertain;
         }
     }
     /// <summary>
@@ -677,6 +683,7 @@ public class VirtualTerminalBackend : ITerminalBackend, ITerminalGraphicsProbeBa
         }
 
         _size = size;
+        _graphicsProbeCoordinator.ObservePixelGeometrySize(size);
         if (raiseEvent)
         {
             _events.Publish(new TerminalResizeEvent { Size = size });
@@ -704,6 +711,7 @@ public class VirtualTerminalBackend : ITerminalBackend, ITerminalGraphicsProbeBa
         lock (_inputLock)
         {
             IsInputRunning = false;
+            _graphicsProbeCoordinator.EndInput();
             _inputOptions = null;
             _inputDecoder?.Dispose();
             _inputDecoder = null;

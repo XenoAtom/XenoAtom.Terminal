@@ -12,110 +12,293 @@ internal sealed class TerminalGraphicsProbeCoordinator
     private readonly object _sync = new();
     private readonly List<string> _diagnostics = new(4);
     private PixelReports _pixelReports;
+    private int _pixelGeometryVersion;
+    private TerminalSize? _observedGeometrySize;
+    private bool _awaitingResizedGeometry;
     private bool _awaitingLateDa1;
+    private bool _inputEnded;
+    private long _inputGeneration;
     private IReadOnlyList<int>? _lastDeviceFeatureCodes;
 
     public AnsiKittyGraphicsReply? LastKittyReply { get; private set; }
 
     public TerminalPixelMetrics? LastPixelMetrics { get; private set; }
+    public int PixelGeometryVersion => Volatile.Read(ref _pixelGeometryVersion);
+
+    public bool AwaitingResizedGeometry
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _awaitingResizedGeometry;
+            }
+        }
+    }
+
+    public void ObservePixelGeometrySize(TerminalSize size)
+    {
+        lock (_sync)
+        {
+            if (_observedGeometrySize == size)
+            {
+                return;
+            }
+
+            var previous = _observedGeometrySize;
+            _observedGeometrySize = size;
+            if (previous is null)
+            {
+                return;
+            }
+
+            // Some terminal hosts temporarily answer XTWINOPS with the old grid.
+            // Expect the resized grid unless prior reports established that the
+            // terminal's VT grid differs from the backend's grid.
+            if (LastPixelMetrics is not { } pixels ||
+                new TerminalSize(pixels.Columns, pixels.Rows) == previous)
+            {
+                _awaitingResizedGeometry = true;
+            }
+
+            // The caller can observe a size change before the input loop publishes
+            // its resize event. Count that change only once.
+            Interlocked.Increment(ref _pixelGeometryVersion);
+            _pixelReports = default;
+            LastPixelMetrics = null;
+            if (_supportRequest is { RequestsPixels: true } request)
+            {
+                request.GeometryInvalidated = true;
+                request.Result = request.Result with { PixelMetrics = null };
+            }
+        }
+    }
 
     public IReadOnlyList<string> Diagnostics => _diagnostics;
 
     private SupportRequest? _supportRequest;
     private static int s_nextImageId;
 
-    public async ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(
+    public long InputGeneration
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _inputGeneration;
+            }
+        }
+    }
+
+    public bool IsCurrentInput(long generation)
+    {
+        lock (_sync)
+        {
+            return !_inputEnded && _inputGeneration == generation;
+        }
+    }
+
+    public void BeginInput()
+    {
+        lock (_sync)
+        {
+            _inputGeneration++;
+            _inputEnded = false;
+        }
+    }
+
+    public void EndInput()
+    {
+        lock (_sync)
+        {
+            _inputEnded = true;
+            if (_supportRequest is { } request)
+            {
+                request.InputEnded = true;
+                request.Replies.TrySetResult(null);
+            }
+        }
+    }
+
+    public Task? GetConflictingRequest(TerminalProbeKind kind)
+    {
+        lock (_sync)
+        {
+            return _supportRequest is { } active && (active.InputEnded || !active.Covers(kind))
+                ? active.Released.Task
+                : null;
+        }
+    }
+
+    public ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(
         ITerminalGraphicsProbeBackend backend, TimeSpan timeout, CancellationToken cancellationToken,
-        bool synchronizedOutputOnly = false, bool pixelMetricsOnly = false)
+        TerminalProbeKind kind = TerminalProbeKind.Full, Func<TerminalGraphicsProbeResult, TerminalGraphicsProbeResult>? publish = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         SupportRequest request;
-        Task<TerminalGraphicsProbeResult>? shared = null;
         lock (_sync)
         {
             if (_supportRequest is { } active)
             {
-                if (!pixelMetricsOnly || !active.RequestsPixels)
+                if (active.InputEnded)
                 {
-                    throw new InvalidOperationException("A graphics support query is already active.");
+                    return ValueTask.FromResult<TerminalGraphicsProbeResult?>(null);
                 }
-                shared = active.Completion.Task;
-                request = active;
+                if (!active.Covers(kind))
+                {
+                    throw new InvalidOperationException("An incompatible graphics support query is already active.");
+                }
+
+                // Every caller owns only its wait. The batch is bounded by its
+                // own deadline and is completed when the input loop stops.
+                return WaitForSharedBatchAsync(active.Completion.Task, timeout, cancellationToken);
             }
-            else
+
+            if (_inputEnded || _awaitingLateDa1)
             {
-                var full = !synchronizedOutputOnly && !pixelMetricsOnly;
-                if (full && _awaitingLateDa1)
-                {
-                    // DA1 is untagged. Do not let a reply to the expired batch fence a new one.
-                    return null;
-                }
-                var imageId = full ? 0x40000000 | (Interlocked.Add(ref s_nextImageId, 8) & 0x3FFFFFF8) : 0;
-                request = new SupportRequest(imageId, pixelMetricsOnly);
-                if (request.RequestsPixels)
-                {
-                    _pixelReports = default;
-                }
-                _supportRequest = request;
+                // DA1 is untagged. Do not let a reply to the expired batch fence a new one.
+                return ValueTask.FromResult<TerminalGraphicsProbeResult?>(null);
             }
+
+            var imageId = kind == TerminalProbeKind.Full
+                ? 0x40000000 | (Interlocked.Add(ref s_nextImageId, 8) & 0x3FFFFFF8)
+                : 0;
+            request = new SupportRequest(imageId, kind);
+            if (request.RequestsPixels)
+            {
+                _pixelReports = default;
+            }
+            _supportRequest = request;
         }
 
-        if (shared is not null)
-        {
-            return await shared.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
+        // The synchronous portion sends while the caller owns the output lock.
+        // Completion and publication are owned by the batch, not an individual waiter.
+        _ = RunBatchAsync(backend, request, timeout, publish);
+        return new ValueTask<TerminalGraphicsProbeResult?>(request.Completion.Task.WaitAsync(cancellationToken));
+    }
 
-        var sent = false;
+    private static async ValueTask<TerminalGraphicsProbeResult?> WaitForSharedBatchAsync(
+        Task<TerminalGraphicsProbeResult?> completion, TimeSpan timeout, CancellationToken cancellationToken)
+    {
         try
         {
-            using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutSource.CancelAfter(timeout);
+            return await completion.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return null;
+        }
+    }
+
+    private async Task RunBatchAsync(ITerminalGraphicsProbeBackend backend, SupportRequest request,
+        TimeSpan timeout, Func<TerminalGraphicsProbeResult, TerminalGraphicsProbeResult>? publish)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var deliveryAttempted = false;
+        TerminalGraphicsProbeResult? result = null;
+        Exception? error = null;
+        try
+        {
             const string synchronizedOutputQuery = "\x1b[?2026$p";
             const string pixelQuery = "\x1b[14t\x1b[16t\x1b[18t";
-            var sequence = synchronizedOutputOnly ? synchronizedOutputQuery
-                : pixelMetricsOnly ? pixelQuery
-                : FormattableString.Invariant($"\x1b_Gi={request.ImageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\") +
-                  KittyFeatureQueries.Build(request.ImageId) +
-                  $"{synchronizedOutputQuery}{pixelQuery}\x1b[>q\x1b[c";
-            sent = backend.TryWriteGraphicsProbe(sequence);
-            if (!sent)
+            var sequence = request.Kind switch
             {
-                return null;
+                TerminalProbeKind.SynchronizedOutput => synchronizedOutputQuery + "\x1b[c",
+                TerminalProbeKind.PixelMetrics => pixelQuery + "\x1b[c",
+                _ => FormattableString.Invariant($"\x1b_Gi={request.ImageId},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\") +
+                    KittyFeatureQueries.Build(request.ImageId) +
+                    $"{synchronizedOutputQuery}{pixelQuery}\x1b[>q\x1b[c",
+            };
+            lock (_sync)
+            {
+                if (_inputEnded || request.InputEnded)
+                {
+                    return;
+                }
+            }
+
+            var writeResult = backend.WriteGraphicsProbe(sequence);
+            deliveryAttempted = writeResult != TerminalProbeWriteResult.NotSent;
+            if (writeResult != TerminalProbeWriteResult.Sent)
+            {
+                return;
             }
 
             try
             {
-                return await request.Completion.Task.WaitAsync(timeoutSource.Token).ConfigureAwait(false);
+                var remaining = timeout == Timeout.InfiniteTimeSpan
+                    ? timeout : TimeSpan.FromTicks(Math.Max(0, (timeout - System.Diagnostics.Stopwatch.GetElapsedTime(started)).Ticks));
+                result = await request.Replies.Task.WaitAsync(remaining).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (TimeoutException)
             {
                 lock (_sync)
                 {
-                    return KittyFeatureQueries.ApplyLegacyIdentity(request.Result);
+                    result = request.Replies.Task.IsCompletedSuccessfully
+                        ? request.Replies.Task.Result
+                        : KittyFeatureQueries.ApplyLegacyIdentity(request.Result);
                 }
             }
+
+            // Publish exactly once, before releasing the batch or notifying any waiter.
+            if (result is { } reply)
+            {
+                lock (_sync)
+                {
+                    if (request.GeometryInvalidated)
+                    {
+                        reply = reply with { PixelMetrics = null };
+                        result = reply;
+                    }
+                    else if (reply.PixelMetrics is not null)
+                    {
+                        _awaitingResizedGeometry = false;
+                    }
+                }
+                result = publish is null ? reply : publish(reply);
+            }
+        }
+        catch (Exception exception)
+        {
+            error = exception;
         }
         finally
         {
             lock (_sync)
             {
-                _awaitingLateDa1 |= sent && request.ImageId > 0 && !request.Result.DeviceAttributesReceived;
-                request.Completion.TrySetResult(request.Result);
+                _awaitingLateDa1 |= deliveryAttempted && !request.FenceReceived;
                 _supportRequest = null;
+                if (error is null)
+                {
+                    request.Completion.TrySetResult(result);
+                }
+                else
+                {
+                    request.Completion.TrySetException(error);
+                }
+                request.Released.TrySetResult();
             }
         }
     }
 
-    private sealed class SupportRequest(int imageId, bool pixelMetricsOnly)
+    private sealed class SupportRequest(int imageId, TerminalProbeKind kind)
     {
         public int ImageId { get; } = imageId;
-        public bool PixelMetricsOnly { get; } = pixelMetricsOnly;
-        public bool RequestsPixels => ImageId > 0 || PixelMetricsOnly;
-        public TaskCompletionSource<TerminalGraphicsProbeResult> Completion { get; } =
+        public TerminalProbeKind Kind { get; } = kind;
+        public bool RequestsPixels => Kind is TerminalProbeKind.Full or TerminalProbeKind.PixelMetrics;
+        public TaskCompletionSource<TerminalGraphicsProbeResult?> Replies { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<TerminalGraphicsProbeResult?> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Covers(TerminalProbeKind requestedKind) => Kind == TerminalProbeKind.Full || Kind == requestedKind;
+        public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool InputEnded { get; set; }
+        public bool FenceReceived { get; set; }
+        public bool GeometryInvalidated { get; set; }
         public TerminalGraphicsProbeResult Result { get; set; }
     }
+
     public bool TryConsume(AnsiToken token)
     {
         switch (token)
@@ -124,7 +307,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
                 lock (_sync)
                 {
                     if (_supportRequest is { ImageId: > 0 } request &&
-                        !request.Result.DeviceAttributesReceived && kittyReply.ImageId is { } id)
+                        !request.FenceReceived && kittyReply.ImageId is { } id)
                     {
                         if (id == request.ImageId)
                         {
@@ -165,7 +348,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
 
         lock (_sync)
         {
-            if (_supportRequest is not { ImageId: > 0 } request || request.Result.DeviceAttributesReceived)
+            if (_supportRequest is not { ImageId: > 0 } request || request.FenceReceived)
             {
                 return false;
             }
@@ -185,22 +368,18 @@ internal sealed class TerminalGraphicsProbeCoordinator
 
         lock (_sync)
         {
-            if (_supportRequest is not { } request || request.Result.DeviceAttributesReceived)
+            if (_supportRequest is not { } request || request.FenceReceived)
             {
                 return false;
             }
 
-            if (request.PixelMetricsOnly)
+            if (request.Kind == TerminalProbeKind.PixelMetrics)
             {
                 return false;
             }
 
             // Only the set and reset replies indicate a mode we can toggle.
             request.Result = request.Result with { SynchronizedOutputSupported = token.Parameters[1] is 1 or 2 };
-            if (request.ImageId == 0)
-            {
-                request.Completion.TrySetResult(request.Result);
-            }
             return true;
         }
     }
@@ -220,15 +399,22 @@ internal sealed class TerminalGraphicsProbeCoordinator
                 return true;
             }
 
-            if (_supportRequest is not { } request || request.Result.DeviceAttributesReceived)
+            if (_supportRequest is not { } request || request.FenceReceived)
             {
                 return false;
+            }
+            request.FenceReceived = true;
+            var result = request.Result;
+            if (request.Kind != TerminalProbeKind.PixelMetrics)
+            {
+                result = result with { SynchronizedOutputSupported = result.SynchronizedOutputSupported ?? false };
             }
             if (request.ImageId == 0)
             {
-                return false;
+                request.Result = result;
+                request.Replies.TrySetResult(result);
+                return true;
             }
-            var result = request.Result;
             var sixel = false;
             var regis = false;
             for (var index = 1; index < token.Parameters.Length; index++)
@@ -245,7 +431,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
                 SupportsRegis = regis,
             };
             // DA1 is the fence for the earlier queries, including unsupported ones that did not reply.
-            request.Completion.TrySetResult(KittyFeatureQueries.ApplyLegacyIdentity(request.Result));
+            request.Replies.TrySetResult(KittyFeatureQueries.ApplyLegacyIdentity(request.Result));
             return true;
         }
     }
@@ -279,17 +465,29 @@ internal sealed class TerminalGraphicsProbeCoordinator
 
         lock (_sync)
         {
+            // An in-flight query may still receive reports for the previous size.
+            if (_supportRequest is { GeometryInvalidated: true, FenceReceived: false })
+            {
+                return true;
+            }
             _pixelReports.Record(token.Parameters[0], token.Parameters[2], token.Parameters[1]);
             if (_pixelReports.GetMetrics() is { } metrics)
             {
+                if (_awaitingResizedGeometry &&
+                    new TerminalSize(metrics.Columns, metrics.Rows) != _observedGeometrySize)
+                {
+                    // A final grid report can supersede an earlier inferred grid.
+                    LastPixelMetrics = null;
+                    if (_supportRequest is { RequestsPixels: true } staleRequest && !staleRequest.FenceReceived)
+                    {
+                        staleRequest.Result = staleRequest.Result with { PixelMetrics = null };
+                    }
+                    return true;
+                }
                 LastPixelMetrics = metrics;
-                if (_supportRequest is { RequestsPixels: true } request && !request.Result.DeviceAttributesReceived)
+                if (_supportRequest is { RequestsPixels: true } request && !request.FenceReceived)
                 {
                     request.Result = request.Result with { PixelMetrics = metrics };
-                    if (request.PixelMetricsOnly && _pixelReports.HasAllReports)
-                    {
-                        request.Completion.TrySetResult(request.Result);
-                    }
                 }
             }
         }
@@ -299,8 +497,6 @@ internal sealed class TerminalGraphicsProbeCoordinator
     private struct PixelReports
     {
         private int _windowWidth, _windowHeight, _cellWidth, _cellHeight, _columns, _rows;
-
-        internal readonly bool HasAllReports => _windowWidth > 0 && _cellWidth > 0 && _columns > 0;
 
         internal void Record(int kind, int width, int height)
         {

@@ -40,8 +40,9 @@ public sealed class TerminalGraphicsOptions
     public bool AllowMultiplexerPassthrough { get; set; } = true;
 
     /// <summary>
-    /// Gets or sets the timeout budget for active probes.
+    /// Gets or sets the timeout budget for input readiness, output contention and replies to active probes.
     /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative (other than infinite) or exceeds the supported timer range.</exception>
     public TimeSpan ProbeTimeout
     {
         get => _probeTimeout;

@@ -12,5 +12,12 @@ internal interface ITerminalGraphicsProbeBackend
 
     Task VtInputReady => Task.CompletedTask;
 
-    bool TryWriteGraphicsProbe(string sequence);
+    TerminalProbeWriteResult WriteGraphicsProbe(string sequence);
+}
+
+internal enum TerminalProbeWriteResult
+{
+    NotSent,
+    Sent,
+    Uncertain,
 }

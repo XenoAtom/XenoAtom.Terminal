@@ -15,7 +15,7 @@ public readonly record struct TerminalGraphicsProbeResult(
     bool DeviceAttributesReceived, bool SupportsSixel, bool SupportsRegis, AnsiKittyGraphicsReply? KittyReply)
 {
     /// <summary>
-    /// Gets whether DEC private mode 2026 can be toggled, or null if the terminal did not report it.
+    /// Gets whether DEC private mode 2026 can be toggled, or null if the probe timed out without a mode report or DA1.
     /// </summary>
     public bool? SynchronizedOutputSupported { get; init; }
 

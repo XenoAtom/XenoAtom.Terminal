@@ -18,7 +18,8 @@ namespace XenoAtom.Terminal.Backends;
 [SupportedOSPlatform("macos")]
 internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsProbeBackend
 {
-    private readonly Lock _inputLock = new();
+    private readonly TerminalInputWorker _inputWorker = new();
+    private readonly Lock _outputLock;
     private readonly Lock _termiosLock = new();
     private readonly TerminalEventBroadcaster _events = new();
     private readonly TerminalGraphicsProbeCoordinator _graphicsProbeCoordinator = new();
@@ -32,9 +33,6 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
     private TerminalInputOptions? _inputOptions;
     private AnsiWriter _ansi = null!;
     private UnixClipboard.Provider _clipboardProvider;
-
-    private Task? _inputTask;
-    private CancellationTokenSource? _inputCts;
 
     private bool _hasSavedInputTermios;
     private LibC.termios_linux _savedInputTermiosLinux;
@@ -54,14 +52,17 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
 
     private bool? _kittyKeyboardSupported;
     private bool _kittyKeyboardEnabled;
+    private bool _kittyKeyboardEnableAttempted;
+    private bool _kittyKeyboardCleanupPending;
 
     private string _title = string.Empty;
 
     private ConsoleCancelEventHandler? _cancelKeyPressHandler;
     private bool _isCancelKeyPressHooked;
 
-    public UnixTerminalBackend()
+    public UnixTerminalBackend(Lock? outputLock = null)
     {
+        _outputLock = outputLock ?? new Lock();
         _cursorPositionReportHandler = OnCursorPositionReport;
     }
 
@@ -690,23 +691,24 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
     }
 
 
-    bool ITerminalGraphicsProbeBackend.TryWriteGraphicsProbe(string sequence)
+    TerminalProbeWriteResult ITerminalGraphicsProbeBackend.WriteGraphicsProbe(string sequence)
     {
         ArgumentNullException.ThrowIfNull(sequence);
         if (!Capabilities.AnsiEnabled || Capabilities.IsOutputRedirected || Capabilities.IsInputRedirected)
         {
-            return false;
+            return TerminalProbeWriteResult.NotSent;
         }
 
         try
         {
             Out.Write(sequence);
             Out.Flush();
-            return true;
+            return TerminalProbeWriteResult.Sent;
         }
         catch
         {
-            return false;
+            // Write or Flush can throw after delivering some or all of the query.
+            return TerminalProbeWriteResult.Uncertain;
         }
     }
 
@@ -837,7 +839,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
             return NoOpScopeOrThrow();
         }
 
-        lock (_inputLock)
+        lock (_inputWorker.Sync)
         {
             if (mode == TerminalMouseMode.Off)
             {
@@ -852,7 +854,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
 
             return TerminalScope.Create(() =>
             {
-                lock (_inputLock)
+                lock (_inputWorker.Sync)
                 {
                     if (Interlocked.Decrement(ref _mouseRefCount) == 0)
                     {
@@ -871,7 +873,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
             return NoOpScopeOrThrow();
         }
 
-        lock (_inputLock)
+        lock (_inputWorker.Sync)
         {
             if (Interlocked.Increment(ref _bracketedPasteRefCount) == 1)
             {
@@ -880,7 +882,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
 
             return TerminalScope.Create(() =>
             {
-                lock (_inputLock)
+                lock (_inputWorker.Sync)
                 {
                     if (Interlocked.Decrement(ref _bracketedPasteRefCount) == 0)
                     {
@@ -1031,92 +1033,48 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
 
     TerminalGraphicsProbeCoordinator ITerminalGraphicsProbeBackend.GraphicsProbeCoordinator => _graphicsProbeCoordinator;
 
-    private Task _vtInputReady = Task.CompletedTask;
-    Task ITerminalGraphicsProbeBackend.VtInputReady => Volatile.Read(ref _vtInputReady);
+    Task ITerminalGraphicsProbeBackend.VtInputReady => _inputWorker.Ready;
 
     /// <inheritdoc />
-    public bool IsInputRunning
-    {
-        get
-        {
-            lock (_inputLock)
-            {
-                return _inputTask is not null;
-            }
-        }
-    }
+    public bool IsInputRunning => _inputWorker.IsRunning;
 
     /// <inheritdoc />
     public void StartInput(TerminalInputOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        var applyMode = false;
 
-        lock (_inputLock)
-        {
-            if (_inputTask is not null)
+        _inputWorker.Start(
+            running =>
             {
                 _inputOptions = options;
                 UpdateCancelKeyPressHook();
-                applyMode = true;
-            }
-            else
+                if (running)
+                {
+                    PrepareInputMode();
+                }
+                else
+                {
+                    _graphicsProbeCoordinator.BeginInput();
+                }
+            },
+            InputLoop,
+            () =>
             {
-                _inputOptions = options;
-                UpdateCancelKeyPressHook();
-                _inputCts = new CancellationTokenSource();
-                var token = _inputCts.Token;
-                var ready = _options?.Graphics is { DiscoverOnInputStart: true } graphics &&
-                    !TerminalGraphicsDetector.IsProbingDisabled(graphics)
-                    ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-                    : null;
-                Volatile.Write(ref _vtInputReady, ready?.Task ?? Task.CompletedTask);
-                _inputTask = Task.Run(() => InputLoop(token, ready), token);
-            }
-        }
-
-        if (applyMode)
-        {
-            PrepareInputMode();
-        }
+                try
+                {
+                    RestoreSavedInputTermios();
+                }
+                finally
+                {
+                    _graphicsProbeCoordinator.EndInput();
+                    RemoveCancelKeyPressHook();
+                }
+            });
     }
 
     /// <inheritdoc />
-    public async Task StopInputAsync(CancellationToken cancellationToken)
-    {
-        Task? task;
-        CancellationTokenSource? cts;
-
-        lock (_inputLock)
-        {
-            task = _inputTask;
-            cts = _inputCts;
-            _inputTask = null;
-            _inputCts = null;
-        }
-
-        RestoreSavedInputTermios();
-
-        if (task is null)
-        {
-            return;
-        }
-
-        cts!.Cancel();
-        try
-        {
-            await task.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            cts.Dispose();
-        }
-
-        RemoveCancelKeyPressHook();
-    }
+    public Task StopInputAsync(CancellationToken cancellationToken) =>
+        _inputWorker.StopAsync(cancellationToken);
 
     /// <inheritdoc />
     public bool TryReadEvent(out TerminalEvent ev) => _events.TryReadEvent(out ev);
@@ -1129,7 +1087,14 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
 
     private unsafe void InputLoop(CancellationToken cancellationToken, TaskCompletionSource? ready)
     {
-        PrepareInputMode();
+        lock (_inputWorker.Sync)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            PrepareInputMode();
+        }
 
         using var decoder = new VtInputDecoder();
 
@@ -1141,11 +1106,13 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
 
         try
         {
+            _kittyKeyboardEnableAttempted = false;
             TryEnableKittyKeyboard(decoder, bytes, chars, cancellationToken);
             ready?.TrySetResult();
 
             while (!cancellationToken.IsCancellationRequested)
             {
+                TryEnableKnownKittyKeyboard(cancellationToken);
                 PublishResizeIfChanged();
 
                 var pollResult = LibC.poll(&pollFd, 1, 50);
@@ -1209,50 +1176,97 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
             return;
         }
 
-        if (_kittyKeyboardSupported == false)
+        if (_kittyKeyboardSupported is null)
+        {
+            _kittyKeyboardSupported = TryProbeKittyKeyboard(decoder, bytes, chars, cancellationToken);
+        }
+
+        TryEnableKnownKittyKeyboard(cancellationToken);
+    }
+
+    private void TryEnableKnownKittyKeyboard(CancellationToken cancellationToken)
+    {
+        if (_kittyKeyboardEnableAttempted || cancellationToken.IsCancellationRequested ||
+            (_kittyKeyboardSupported != true && !_keyboardProbeCoordinator.HasObservedKittyKeyboardReply))
         {
             return;
         }
 
-        if (_kittyKeyboardSupported != true && !TryProbeKittyKeyboard(decoder, bytes, chars, cancellationToken))
+        _kittyKeyboardSupported = true;
+
+        // Late keyboard negotiation runs concurrently with rendering. Never wait
+        // for the output lock here: a caller may stop input inside WriteAtomic.
+        // If a write is active, the next input-loop iteration retries the activation.
+        if (!_outputLock.TryEnter())
         {
-            _kittyKeyboardSupported = false;
             return;
         }
 
         try
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            RestorePendingKittyKeyboardMode();
+
             // Request only disambiguation. This keeps ordinary text as UTF-8 while allowing
             // modified keys such as Shift+Enter and Ctrl+letter to arrive as CSI u.
+            _kittyKeyboardEnableAttempted = true;
             Out.Write("\x1b[>1u");
-            Out.Flush();
             _kittyKeyboardEnabled = true;
-            _kittyKeyboardSupported = true;
+            Out.Flush();
             Capabilities = Capabilities.WithExtendedKeys(true, TerminalExtendedKeyProtocol.KittyKeyboard);
         }
         catch
         {
-            _kittyKeyboardEnabled = false;
+            // Avoid pushing the keyboard mode again after a failed write or flush.
+        }
+        finally
+        {
+            _outputLock.Exit();
         }
     }
 
-    private unsafe bool TryProbeKittyKeyboard(VtInputDecoder decoder, byte[] bytes, char[] chars, CancellationToken cancellationToken)
+    private unsafe bool? TryProbeKittyKeyboard(VtInputDecoder decoder, byte[] bytes, char[] chars, CancellationToken cancellationToken)
     {
-        _keyboardProbeCoordinator.BeginKittyKeyboardQuery();
+        var deadline = Environment.TickCount64 + 250;
+        while (!_outputLock.TryEnter())
+        {
+            if (cancellationToken.IsCancellationRequested || Environment.TickCount64 >= deadline)
+            {
+                // No query was sent. Leave support unknown for the next input start.
+                return null;
+            }
+            Thread.Sleep(1);
+        }
+
         try
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+            RestorePendingKittyKeyboardMode();
+            _keyboardProbeCoordinator.BeginKittyKeyboardQuery();
             Out.Write("\x1b[?u\x1b[c");
             Out.Flush();
         }
         catch
         {
+            // The query may already have reached the terminal. Retain ownership
+            // of its DA1 and accept a late keyboard reply.
             _keyboardProbeCoordinator.EndKittyKeyboardQuery();
             return false;
+        }
+        finally
+        {
+            _outputLock.Exit();
         }
 
         var pollFd = new LibC.PollFd { fd = LibC.STDIN_FILENO, events = LibC.POLLIN, revents = 0 };
         var utf8Decoder = Encoding.UTF8.GetDecoder();
-        var deadline = Environment.TickCount64 + 250;
 
         try
         {
@@ -1306,7 +1320,9 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
                 }
             }
 
-            return false;
+            // A valid mode reply proves keyboard support even if DA1 is late.
+            // The coordinator still owns the outstanding DA1 after this returns.
+            return !cancellationToken.IsCancellationRequested && _keyboardProbeCoordinator.HasObservedKittyKeyboardReply;
         }
         finally
         {
@@ -1321,6 +1337,41 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
             return;
         }
 
+        Volatile.Write(ref _kittyKeyboardCleanupPending, true);
+        if (_outputLock.TryEnter())
+        {
+            try
+            {
+                RestorePendingKittyKeyboardMode();
+            }
+            finally
+            {
+                _outputLock.Exit();
+            }
+            return;
+        }
+
+        // StopInput may be waiting inside WriteAtomic. Defer the pop until the
+        // writer releases the lock, without blocking the input worker.
+        _ = Task.Run(() =>
+        {
+            lock (_outputLock)
+            {
+                RestorePendingKittyKeyboardMode();
+            }
+        });
+    }
+
+    // Called only under the output lock. A new keyboard activation also drains
+    // a deferred pop before pushing its own mode.
+    private void RestorePendingKittyKeyboardMode()
+    {
+        if (!Volatile.Read(ref _kittyKeyboardCleanupPending))
+        {
+            return;
+        }
+
+        Volatile.Write(ref _kittyKeyboardCleanupPending, false);
         _kittyKeyboardEnabled = false;
         try
         {
@@ -1341,6 +1392,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
             return;
         }
 
+        _graphicsProbeCoordinator.ObservePixelGeometrySize(size);
         _lastPublishedResizeSize = size;
         _events.Publish(new TerminalResizeEvent { Size = size });
     }

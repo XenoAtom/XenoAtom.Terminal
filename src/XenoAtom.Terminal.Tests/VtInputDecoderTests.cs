@@ -314,8 +314,85 @@ public sealed class VtInputDecoderTests
         keyboardProbeCoordinator.BeginKittyKeyboardQuery();
         decoder.Decode("\x1b[?25u".AsSpan(), isFinalChunk: true, options: new TerminalInputOptions(), broadcaster, keyboardProbeCoordinator: keyboardProbeCoordinator);
 
+        Assert.IsTrue(keyboardProbeCoordinator.HasObservedKittyKeyboardReply);
+        Assert.IsFalse(keyboardProbeCoordinator.TryGetKittyKeyboardQueryResult(out _));
+        decoder.Decode("\x1b[?64c", true, null, broadcaster, keyboardProbeCoordinator: keyboardProbeCoordinator);
         Assert.IsTrue(keyboardProbeCoordinator.TryGetKittyKeyboardQueryResult(out var flags));
         Assert.AreEqual(25, flags);
         Assert.IsFalse(broadcaster.TryReadEvent(out _));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Decode_LateKeyboardDa1DoesNotCompleteGraphicsBatch(bool keyboardReplied)
+    {
+        using var decoder = new VtInputDecoder();
+        using var broadcaster = new TerminalEventBroadcaster();
+        using var backend = new XenoAtom.Terminal.Backends.VirtualTerminalBackend(TextWriter.Null, TextWriter.Null);
+        var probeBackend = (ITerminalGraphicsProbeBackend)backend;
+        var graphics = probeBackend.GraphicsProbeCoordinator;
+        var keyboard = new TerminalKeyboardProbeCoordinator();
+        backend.StartInput(new TerminalInputOptions());
+        keyboard.BeginKittyKeyboardQuery();
+        if (keyboardReplied)
+        {
+            decoder.Decode("\x1b[?1u", true, null, broadcaster, keyboardProbeCoordinator: keyboard);
+        }
+        keyboard.EndKittyKeyboardQuery();
+        var pending = graphics.QuerySupportAsync(probeBackend, Timeout.InfiniteTimeSpan, CancellationToken.None).AsTask();
+        if (!keyboardReplied)
+        {
+            decoder.Decode("\x1b[?0u", true, null, broadcaster, graphicsProbeCoordinator: graphics, keyboardProbeCoordinator: keyboard);
+        }
+        Assert.IsTrue(keyboard.HasObservedKittyKeyboardReply);
+        decoder.Decode("\x1b[?65;3c", true, null, broadcaster, graphicsProbeCoordinator: graphics, keyboardProbeCoordinator: keyboard);
+        Assert.IsFalse(pending.IsCompleted);
+        decoder.Decode("\x1b[?2026;2$y\x1b[?64;4c", true, null, broadcaster, graphicsProbeCoordinator: graphics, keyboardProbeCoordinator: keyboard);
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.AreEqual(64, result?.DeviceClass);
+        Assert.IsTrue(result?.SynchronizedOutputSupported);
+        Assert.IsTrue(result?.SupportsSixel);
+        Assert.IsFalse(result?.SupportsRegis);
+    }
+
+    [TestMethod]
+    public void Decode_KeyboardReplyAfterDa1DoesNotEnableKeyboard()
+    {
+        using var decoder = new VtInputDecoder();
+        using var broadcaster = new TerminalEventBroadcaster();
+        var keyboard = new TerminalKeyboardProbeCoordinator();
+        keyboard.BeginKittyKeyboardQuery();
+        keyboard.EndKittyKeyboardQuery();
+        decoder.Decode("\x1b[?64c\x1b[?0u", true, null, broadcaster, keyboardProbeCoordinator: keyboard);
+        Assert.IsFalse(keyboard.HasObservedKittyKeyboardReply);
+    }
+
+    [TestMethod]
+    public void Decode_KeyboardReplyAfterFailedWriteDoesNotEnableKeyboard()
+    {
+        using var decoder = new VtInputDecoder();
+        using var broadcaster = new TerminalEventBroadcaster();
+        var keyboard = new TerminalKeyboardProbeCoordinator();
+        keyboard.BeginKittyKeyboardQuery();
+        keyboard.EndKittyKeyboardQuery(sent: false);
+        decoder.Decode("\x1b[?0u", true, null, broadcaster, keyboardProbeCoordinator: keyboard);
+        Assert.IsFalse(keyboard.HasObservedKittyKeyboardReply);
+    }
+
+    [TestMethod]
+    public void Decode_KeyboardProbeDoesNotConsumePastedReplies()
+    {
+        using var decoder = new VtInputDecoder();
+        using var broadcaster = new TerminalEventBroadcaster();
+        var keyboard = new TerminalKeyboardProbeCoordinator();
+        keyboard.BeginKittyKeyboardQuery();
+        decoder.Decode("\x1b[200~\x1b[?1u\x1b[?64c\x1b[201~", true, null, broadcaster, keyboardProbeCoordinator: keyboard);
+        Assert.IsFalse(keyboard.TryGetKittyKeyboardQueryResult(out _));
+        Assert.IsTrue(broadcaster.TryReadEvent(out var paste));
+        Assert.AreEqual("\x1b[?1u\x1b[?64c", ((TerminalPasteEvent)paste).Text);
+        decoder.Decode("\x1b[?64c", true, null, broadcaster, keyboardProbeCoordinator: keyboard);
+        Assert.IsTrue(keyboard.TryGetKittyKeyboardQueryResult(out var flags));
+        Assert.IsNull(flags);
     }
 }
