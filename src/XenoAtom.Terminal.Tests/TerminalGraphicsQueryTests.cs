@@ -40,6 +40,62 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    [DataRow(3)]
+    [DataRow(4)]
+    public async Task QuerySupportAsync_DoesNotInterpretVt100OptionMaskAsGraphics(int mask)
+    {
+        var backend = new VirtualTerminalBackend(TextWriter.Null, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend);
+        terminal.StartInput();
+        var pending = terminal.Graphics.QuerySupportAsync();
+        backend.FeedInput($"\x1b[?1;{mask}c");
+        var result = await pending;
+        Assert.AreEqual(1, result?.DeviceClass);
+        Assert.IsFalse(result?.SupportsSixel);
+        Assert.IsFalse(result?.SupportsRegis);
+    }
+
+    [TestMethod]
+    public async Task QuerySupportAsync_IgnoresMalformedAndUnsolicitedReports()
+    {
+        using var output = new StringWriter();
+        var backend = new VirtualTerminalBackend(output, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend);
+        terminal.StartInput();
+        backend.FeedInput("\x1b[?64;4c\x1b[?2026;1$y\x1bP>|Late\x1b\\\x1b[?1u");
+        Assert.IsNull(terminal.Capabilities.VtProbe);
+
+        var pending = terminal.Graphics.QuerySupportAsync();
+        var id = ReadQueryId(output);
+        backend.FeedInput($"\x1b_Gi={id},i=1;OK\x1b\\\x1b[4;480;800;1t\x1b[6;20;10t");
+        backend.FeedInput($"\x1b_Gi={id},p=42;OK\x1b\\\x1b_Gi={id},I=2;OK\x1b\\");
+        backend.FeedInput("\x1b[?2026;2$y\x1b[?2026;$y\x1b[?64:4c\x1b[?65;3c");
+
+        var result = await pending;
+        Assert.AreEqual(65, result?.DeviceClass);
+        Assert.IsTrue(result?.SynchronizedOutputSupported);
+        Assert.IsNull(result?.KittyReply);
+        Assert.IsNull(result?.PixelMetrics);
+        Assert.IsNull(result?.TerminalIdentity);
+        Assert.IsFalse(terminal.TryReadEvent(out _));
+    }
+
+    [TestMethod]
+    public async Task QuerySupportAsync_IgnoresQueryEchoAndControlCharactersInIdentity()
+    {
+        using var output = new StringWriter();
+        var backend = new VirtualTerminalBackend(output, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend);
+        terminal.StartInput();
+        var pending = terminal.Graphics.QuerySupportAsync();
+        backend.FeedInput(output.ToString());
+        backend.FeedInput("\x1bP>|Host\rUnexpected\x1b\\\x1b[?64c");
+        var result = await pending;
+        Assert.IsNull(result?.KittyReply);
+        Assert.IsNull(result?.TerminalIdentity);
+    }
+
+    [TestMethod]
     public async Task QuerySupportAsync_HandlesSingleCharacterInputChunks()
     {
         using var output = new StringWriter();
@@ -231,6 +287,25 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    public async Task PrivateMode_ClosesSynchronizedOutputWhenPolicyChangesMidFrame()
+    {
+        using var output = new StringWriter();
+        var backend = new VirtualTerminalBackend(output, TextWriter.Null);
+        using var terminal = new TerminalInstance(backend);
+        terminal.StartInput();
+        var pending = terminal.Graphics.QuerySynchronizedOutputAsync();
+        output.GetStringBuilder().Clear();
+        terminal.PrivateMode(2026, true);
+        backend.FeedInput("\x1b[?64c");
+        Assert.IsFalse(await pending);
+
+        terminal.PrivateMode(2026, false);
+        terminal.PrivateMode(2026, true);
+        terminal.PrivateMode(2026, false);
+        Assert.AreEqual("\x1b[?2026h\x1b[?2026l", output.ToString());
+    }
+
+    [TestMethod]
     public async Task RefreshCapabilitiesAsync_MissingModeReplyKeepsPreviousSupport()
     {
         using var output = new StringWriter();
@@ -267,6 +342,27 @@ public sealed class TerminalGraphicsQueryTests
         backend.FeedInput("\x1b[?64;4c");
         Assert.AreEqual((bool?)true, await pending);
         Assert.IsTrue(terminal.Capabilities.SupportsSynchronizedOutput);
+    }
+
+    [TestMethod]
+    public async Task QuerySupportAsync_TimeoutDoesNotReportConfiguredPolicyAsObserved()
+    {
+        var backend = new VirtualTerminalBackend(TextWriter.Null, TextWriter.Null, capabilities: new TerminalCapabilities
+        {
+            AnsiEnabled = true,
+            ColorLevel = TerminalColorLevel.TrueColor,
+            IsInputRedirected = false,
+            IsOutputRedirected = false,
+            SupportsPrivateModes = true,
+            SynchronizedOutputSupported = false,
+        });
+        var options = new TerminalOptions();
+        options.Graphics.ProbeTimeout = TimeSpan.Zero;
+        using var terminal = new TerminalInstance(backend, options);
+        terminal.StartInput();
+        Assert.IsNull((await terminal.Graphics.QuerySupportAsync())?.SynchronizedOutputSupported);
+        Assert.IsFalse(terminal.Capabilities.SynchronizedOutputSupported);
+        Assert.IsNull(terminal.Capabilities.VtProbe);
     }
 
     [TestMethod]
@@ -373,7 +469,7 @@ public sealed class TerminalGraphicsQueryTests
         terminal.StartInput();
         terminal.StartInput();
 
-        await WaitUntilAsync(() => backend.GetOutText().Contains("\x1b[?2026$p", StringComparison.Ordinal));
+        await WaitForOutputAsync(terminal, () => backend.GetOutText().Contains("\x1b[?2026$p", StringComparison.Ordinal));
         Assert.IsNull(terminal.Capabilities.VtProbe);
         Assert.HasCount(1, Regex.Matches(backend.GetOutText(), @"\x1b\[\?2026\$p"));
         backend.FeedInput("\x1b[?2026;2$y\x1b[?65;3;4c");
@@ -388,7 +484,9 @@ public sealed class TerminalGraphicsQueryTests
     {
         using var output = new StringWriter();
         var backend = new VirtualTerminalBackend(output, TextWriter.Null);
-        using var terminal = new TerminalInstance(backend);
+        var options = new TerminalOptions();
+        options.Graphics.AllowHeuristicEnablement = false;
+        using var terminal = new TerminalInstance(backend, options);
         terminal.StartInput();
         var first = terminal.Graphics.RefreshCapabilitiesAsync();
         backend.FeedInput($"\x1b_Gi={ReadQueryId(output)};OK\x1b\\\x1b[?64c");
@@ -411,11 +509,20 @@ public sealed class TerminalGraphicsQueryTests
         options.Graphics.ProbeTimeout = Timeout.InfiniteTimeSpan;
         using var terminal = new TerminalInstance(backend, options);
         terminal.StartInput();
-        await WaitUntilAsync(() => backend.GetOutText().Contains("\x1b[?2026$p", StringComparison.Ordinal));
+        await WaitForOutputAsync(terminal, () => backend.GetOutText().Contains("\x1b[?2026$p", StringComparison.Ordinal));
 
         await terminal.StopInputAsync().WaitAsync(TimeSpan.FromSeconds(3));
         Assert.IsNull(terminal.Capabilities.VtProbe);
     }
+
+    private static Task WaitForOutputAsync(TerminalInstance terminal, Func<bool> condition) =>
+        WaitUntilAsync(() =>
+        {
+            // StringWriter and InMemoryTerminalBackend read a mutable StringBuilder.
+            var matched = false;
+            terminal.WriteAtomic((TextWriter _) => matched = condition());
+            return matched;
+        });
 
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
@@ -510,6 +617,28 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    public async Task Queries_WithoutVtDecoder_DoNotWriteOrStartInput()
+    {
+        using var output = new StringWriter();
+        var options = new TerminalOptions();
+        options.Graphics.DiscoverOnInputStart = true;
+        using var terminal = new TerminalInstance(new NonVtBackend(output), options);
+        Assert.IsNull(await terminal.Graphics.QueryPixelMetricsAsync());
+        Assert.IsFalse(terminal.IsInputRunning);
+        terminal.StartInput();
+        Assert.IsNull(await terminal.Graphics.QuerySupportAsync());
+        Assert.IsNull(await terminal.Graphics.QuerySynchronizedOutputAsync());
+        Assert.IsNull(await terminal.Graphics.QueryPixelMetricsAsync());
+        await terminal.StopInputAsync();
+        Assert.AreEqual(string.Empty, output.ToString());
+    }
+
+    private sealed class NonVtBackend(TextWriter output) : VirtualTerminalBackend(output, TextWriter.Null), ITerminalGraphicsProbeBackend
+    {
+        bool ITerminalGraphicsProbeBackend.SupportsVtGraphicsReplies => false;
+    }
+
+    [TestMethod]
     public async Task QuerySupportAsync_WithoutRunningInput_DoesNotWrite()
     {
         using var output = new StringWriter();
@@ -550,10 +679,7 @@ public sealed class TerminalGraphicsQueryTests
         options.Graphics.ProbeTimeout = Timeout.InfiniteTimeSpan;
         using var terminal = new TerminalInstance(backend, options);
         terminal.StartInput();
-        await WaitUntilAsync(() => backend.GetOutText().Contains("\x1b[?2026$p", StringComparison.Ordinal));
-        // Seeing the query text does not guarantee that the background writer
-        // has released the output lock. Synchronize before joining the batch.
-        terminal.WriteAtomic((TextWriter _) => { });
+        await WaitForOutputAsync(terminal, () => backend.GetOutText().Contains("\x1b[?2026$p", StringComparison.Ordinal));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         var full = terminal.Graphics.QuerySupportAsync(timeout.Token);
         var mode = terminal.Graphics.QuerySynchronizedOutputAsync(timeout.Token);
@@ -634,14 +760,16 @@ public sealed class TerminalGraphicsQueryTests
     {
         using var output = new StringWriter();
         var backend = new VirtualTerminalBackend(output, TextWriter.Null);
-        using var terminal = new TerminalInstance(backend);
+        var options = new TerminalOptions();
+        options.Graphics.ProbeTimeout = TimeSpan.FromSeconds(5);
+        using var terminal = new TerminalInstance(backend, options);
         terminal.StartInput();
         var mode = terminal.Graphics.QuerySynchronizedOutputAsync();
         var full = terminal.Graphics.QuerySupportAsync();
         Assert.AreEqual("\x1b[?2026$p\x1b[c", output.ToString());
         backend.FeedInput("\x1b[?2026;2$y\x1b[?64c");
         Assert.IsTrue(await mode);
-        await WaitUntilAsync(() => output.ToString().Contains("\x1b[>q", StringComparison.Ordinal));
+        await WaitForOutputAsync(terminal, () => output.ToString().Contains("\x1b[>q", StringComparison.Ordinal));
         backend.FeedInput("\x1b[?2026;2$y\x1b[?64;4c");
         Assert.IsTrue((await full)?.SupportsSixel);
     }
@@ -779,7 +907,7 @@ public sealed class TerminalGraphicsQueryTests
             Assert.AreEqual("\x1b[?2026$p\x1b[c", output.ToString());
             releasePublication.Set();
             Assert.IsTrue((await first)?.SynchronizedOutputSupported);
-            await WaitUntilAsync(() => output.ToString().Contains("\x1b[>q", StringComparison.Ordinal));
+            await WaitForOutputAsync(terminal, () => output.ToString().Contains("\x1b[>q", StringComparison.Ordinal));
             backend.FeedInput("\x1b[?2026;0$y\x1b[?64c");
             Assert.IsFalse((await next)?.SynchronizedOutputSupported);
             Assert.IsFalse(terminal.Capabilities.SynchronizedOutputSupported);
@@ -867,7 +995,9 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
-    public async Task QueryWaitingForOutput_DoesNotMigrateToRestartedInput()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task QueryWaitingForOutput_DoesNotMigrateToRestartedInput(bool waitBeforeRestart)
     {
         using var output = new StringWriter();
         var backend = new ReadinessObservedBackend(output);
@@ -881,6 +1011,11 @@ public sealed class TerminalGraphicsQueryTests
             previous = Task.Run(async () => await terminal.Graphics.QuerySupportAsync());
             Assert.IsTrue(backend.ReadinessObserved.Wait(TimeSpan.FromSeconds(3)));
             terminal.StopInputAsync().GetAwaiter().GetResult();
+            if (waitBeforeRestart)
+            {
+                // The old wait must end even if the caller still owns the output lock.
+                Assert.IsNull(previous.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
+            }
             terminal.StartInput();
         })).WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -1030,6 +1165,24 @@ public sealed class TerminalGraphicsQueryTests
     }
 
     [TestMethod]
+    public async Task QuerySupportAsync_LateReportsCannotDefeatResizeValidation()
+    {
+        var backend = new VirtualTerminalBackend(TextWriter.Null, TextWriter.Null, new TerminalSize(80, 24));
+        using var terminal = new TerminalInstance(backend);
+        terminal.StartInput();
+        var initial = terminal.Graphics.QuerySupportAsync();
+        backend.FeedInput("\x1b[4;480;800t\x1b[6;20;10t\x1b[8;24;80t\x1b[?64c");
+        Assert.IsNotNull((await initial)?.PixelMetrics);
+
+        backend.FeedInput("\x1b[8;25;80t");
+        backend.SetSize(new TerminalSize(120, 30));
+        var resized = terminal.Graphics.QuerySupportAsync();
+        backend.FeedInput("\x1b[4;480;800t\x1b[6;20;10t\x1b[8;24;80t\x1b[?64c");
+        Assert.IsNull((await resized)?.PixelMetrics);
+        Assert.IsNull(terminal.Graphics.Capabilities.PixelMetrics);
+    }
+
+    [TestMethod]
     public async Task QueryPixelMetricsAsync_ResizePreservesForcedGeometry()
     {
         using var output = new StringWriter();
@@ -1068,7 +1221,7 @@ public sealed class TerminalGraphicsQueryTests
         var pending = terminal.Graphics.QueryPixelMetricsAsync().AsTask();
         var firstLength = output.GetStringBuilder().Length;
         backend.FeedInput("\x1b[4;480;800t\x1b[6;20;10t\x1b[8;24;80t\x1b[?64c");
-        await WaitUntilAsync(() => pending.IsCompleted || output.GetStringBuilder().Length > firstLength);
+        await WaitForOutputAsync(terminal, () => pending.IsCompleted || output.GetStringBuilder().Length > firstLength);
         Assert.IsFalse(pending.IsCompleted, "The old grid must not complete the refresh.");
         Assert.IsNull(terminal.Graphics.Capabilities.PixelMetrics);
         backend.FeedInput("\x1b[4;600;1200t\x1b[6;20;10t\x1b[8;30;120t\x1b[?64c");
@@ -1093,7 +1246,7 @@ public sealed class TerminalGraphicsQueryTests
         var firstLength = output.GetStringBuilder().Length;
         // ConPTY can announce the new grid before the emulator reports it.
         backend.FeedInput("\x1b[4;480;800t\x1b[6;20;10t\x1b[8;24;80t\x1b[?64c");
-        await WaitUntilAsync(() => output.GetStringBuilder().Length > firstLength);
+        await WaitForOutputAsync(terminal, () => output.GetStringBuilder().Length > firstLength);
         Assert.IsNull(terminal.Graphics.Capabilities.PixelMetrics);
         backend.FeedInput("\x1b[4;600;1200t\x1b[6;20;10t\x1b[8;30;120t\x1b[?64c");
         var expected = new TerminalPixelMetrics(1200, 600, 10, 20, 120, 30);

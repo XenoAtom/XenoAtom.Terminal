@@ -30,6 +30,7 @@ public sealed partial class TerminalInstance : IDisposable
 
     private bool _isDisposed;
     private bool _isInitialized;
+    private bool _synchronizedOutputActive;
 
     private ITerminalBackend? _backend;
     private TerminalOptions? _options;
@@ -273,7 +274,7 @@ public sealed partial class TerminalInstance : IDisposable
                 KittyReply = result.KittyReply is { } kitty && kitty.Status != previous.KittyReply?.Status
                     ? kitty
                     : previous.KittyReply,
-                SynchronizedOutputSupported = synchronizedOutput,
+                SynchronizedOutputSupported = result.SynchronizedOutputSupported ?? previous.SynchronizedOutputSupported,
                 PixelMetrics = result.PixelMetrics ?? previous.PixelMetrics,
                 TerminalIdentity = result.TerminalIdentity ?? previous.TerminalIdentity,
                 KnownKittyFeatures = result.KnownKittyFeatures | previous.KnownKittyFeatures,
@@ -832,6 +833,7 @@ public sealed partial class TerminalInstance : IDisposable
         }
 
         _isInitialized = false;
+        _synchronizedOutputActive = false;
         _backend = null;
         Volatile.Write(ref _graphicsSnapshot, null);
         _options = null;
@@ -1380,7 +1382,7 @@ public sealed partial class TerminalInstance : IDisposable
             while (!_outputLock.TryEnter())
             {
                 var remaining = Remaining();
-                if (remaining == TimeSpan.Zero)
+                if (remaining == TimeSpan.Zero || !coordinator.IsCurrentInput(generation))
                 {
                     return null;
                 }

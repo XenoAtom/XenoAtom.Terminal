@@ -171,7 +171,7 @@ public static partial class Terminal
     public static TerminalInstance SetMode(int mode, bool enabled) => Instance.SetMode(mode, enabled);
 
     /// <inheritdoc cref="AnsiWriter.PrivateMode(int,bool)"/>
-    /// <remarks>Mode 2026 is suppressed when synchronized output is known to be unavailable.</remarks>
+    /// <remarks>Mode 2026 is suppressed when known to be unavailable, except when closing a frame opened by this method.</remarks>
     public static TerminalInstance PrivateMode(int mode, bool enabled) => Instance.PrivateMode(mode, enabled);
 
     /// <inheritdoc cref="AnsiWriter.CursorStyle(AnsiCursorStyle)"/>

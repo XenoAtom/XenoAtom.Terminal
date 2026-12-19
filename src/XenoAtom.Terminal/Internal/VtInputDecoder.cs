@@ -13,7 +13,11 @@ internal sealed class VtInputDecoder : IDisposable
     private readonly AnsiTokenizer _tokenizer;
     private readonly List<AnsiToken> _tokens;
     private readonly StringBuilder _pasteBuilder;
+    // Idle polls are 50 ms apart: a held reply fragment is flushed after about one second.
+    private const int MaxHeldIdlePolls = 20;
+
     private bool _isInPaste;
+    private int _idlePolls;
 
     public VtInputDecoder()
     {
@@ -22,12 +26,31 @@ internal sealed class VtInputDecoder : IDisposable
         _pasteBuilder = new StringBuilder(256);
     }
 
-    public void Decode(ReadOnlySpan<char> chunk, bool isFinalChunk, TerminalInputOptions? options, TerminalEventBroadcaster events, Func<AnsiCursorPosition, bool>? cursorPositionReport = null, TerminalGraphicsProbeCoordinator? graphicsProbeCoordinator = null, TerminalKeyboardProbeCoordinator? keyboardProbeCoordinator = null)
+    public void Decode(ReadOnlySpan<char> chunk, bool isFinalChunk, TerminalInputOptions? options, TerminalEventBroadcaster events, Func<AnsiCursorPosition, bool>? cursorPositionReport = null, TerminalGraphicsProbeCoordinator? graphicsProbeCoordinator = null, TerminalKeyboardProbeCoordinator? keyboardProbeCoordinator = null, bool isIdlePoll = false)
     {
         ArgumentNullException.ThrowIfNull(events);
 
+        // A 50 ms poll timeout resolves a standalone Escape key. It is not EOF: while a probe awaits
+        // replies, keep a fragmented CSI, APC or DCS for up to one second of idle time, so that the rest
+        // of a reply is not decoded as keys. Without a pending probe the flush stays immediate, because
+        // ESC [ and ESC P are also what Alt+[ and Alt+Shift+P send.
+        var holdFragments = isIdlePoll && graphicsProbeCoordinator?.IsAwaitingReplies == true;
+        if (holdFragments && _idlePolls > 0 && ++_idlePolls < MaxHeldIdlePolls)
+        {
+            return;
+        }
+        var firstIdle = holdFragments && _idlePolls == 0;
+        _idlePolls = 0;
         _tokens.Clear();
         _tokenizer.Tokenize(chunk, isFinalChunk, _tokens);
+        if (firstIdle && _tokens is [UnknownEscapeToken { Raw: var raw }] &&
+            (raw is ['\x1b', '[' or '_' or 'P', ..] or ['\x9b' or '\x9f' or '\x90', ..]))
+        {
+            _idlePolls = 1;
+            _tokens.Clear();
+            _tokenizer.Tokenize(raw, isFinalChunk: false, _tokens);
+            return;
+        }
 
         var mouseEnabled = options?.EnableMouseEvents == true;
         var captureCtrlC = options?.CaptureCtrlC == true && options.TreatControlCAsInput != true;
@@ -139,6 +162,33 @@ internal sealed class VtInputDecoder : IDisposable
                 continue;
             }
         }
+    }
+
+    // The tolerant tokenizer maps empty fields to zero and accepts subparameters.
+    // Probe reports require explicit decimal fields separated by semicolons.
+    internal static bool HasReportParameters(CsiToken token)
+    {
+        if (token.Parameters.Length == 0 || token.Raw is not { } raw)
+        {
+            return token.Parameters.Length > 0;
+        }
+
+        var start = (raw.StartsWith('\x1b') ? 2 : 1) + (token.PrivateMarker.HasValue ? 1 : 0);
+        var end = raw.Length - token.Intermediates.Length - 1;
+        if (start >= end)
+        {
+            return false;
+        }
+        var parameters = raw.AsSpan(start, end - start);
+        foreach (var range in parameters.Split(';'))
+        {
+            if (!int.TryParse(parameters[range], System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out _))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     public void Dispose()

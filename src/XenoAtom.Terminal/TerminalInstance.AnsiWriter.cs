@@ -401,15 +401,23 @@ public sealed partial class TerminalInstance
     }
 
     /// <inheritdoc cref="AnsiWriter.PrivateMode(int,bool)"/>
-    /// <remarks>Mode 2026 is suppressed when synchronized output is known to be unavailable.</remarks>
+    /// <remarks>Mode 2026 is suppressed when known to be unavailable, except when closing a frame opened by this method.</remarks>
     public TerminalInstance PrivateMode(int mode, bool enabled)
     {
-        if (mode == 2026 && !Capabilities.SupportsSynchronizedOutput)
+        lock (_outputLock)
         {
-            return this;
-        }
+            // Discovery may change the policy between the two markers of a frame.
+            if (mode == 2026 && (enabled || !_synchronizedOutputActive) && !Capabilities.SupportsSynchronizedOutput)
+            {
+                return this;
+            }
 
-        lock (_outputLock) { _writerUnsafe!.PrivateMode(mode, enabled); }
+            _writerUnsafe!.PrivateMode(mode, enabled);
+            if (mode == 2026)
+            {
+                _synchronizedOutputActive = enabled;
+            }
+        }
         return this;
     }
 

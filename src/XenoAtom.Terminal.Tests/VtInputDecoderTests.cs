@@ -357,6 +357,66 @@ public sealed class VtInputDecoderTests
     }
 
     [TestMethod]
+    public void Decode_EchoedOrMalformedKeyboardQueryDoesNotEnableKeyboard()
+    {
+        using var decoder = new VtInputDecoder();
+        using var broadcaster = new TerminalEventBroadcaster();
+        var keyboard = new TerminalKeyboardProbeCoordinator();
+        keyboard.BeginKittyKeyboardQuery();
+        decoder.Decode("\x1b[?u\x1b[?1;2u\x1b[?64c", true, null, broadcaster, keyboardProbeCoordinator: keyboard);
+        Assert.IsTrue(keyboard.TryGetKittyKeyboardQueryResult(out var flags));
+        Assert.IsNull(flags);
+        Assert.IsFalse(broadcaster.TryReadEvent(out _));
+    }
+
+    [TestMethod]
+    public async Task Decode_IdlePollDoesNotSplitProbeRepliesIntoKeys()
+    {
+        using var decoder = new VtInputDecoder();
+        using var broadcaster = new TerminalEventBroadcaster();
+        using var output = new StringWriter();
+        using var backend = new XenoAtom.Terminal.Backends.VirtualTerminalBackend(output, TextWriter.Null);
+        backend.Initialize(new TerminalOptions());
+        backend.StartInput(new TerminalInputOptions());
+        var probeBackend = (ITerminalGraphicsProbeBackend)backend;
+        var graphics = probeBackend.GraphicsProbeCoordinator;
+        var pending = graphics.QuerySupportAsync(probeBackend, TimeSpan.FromSeconds(1), CancellationToken.None);
+        var id = System.Text.RegularExpressions.Regex.Match(output.ToString(), @"\x1b_Gi=(\d+),").Groups[1].Value;
+        foreach (var chunk in new[] { "\x1b_Gi=", id + ";OK\x1b\\\x1bP>|Term", "(1)\x1b\\\x1b[?20", "26;2$y\x1b[?64;", "4c" })
+        {
+            decoder.Decode(chunk, false, null, broadcaster, graphicsProbeCoordinator: graphics);
+            decoder.Decode([], true, null, broadcaster, graphicsProbeCoordinator: graphics, isIdlePoll: true);
+        }
+
+        Assert.IsFalse(broadcaster.TryReadEvent(out _));
+        var result = await pending;
+        Assert.AreEqual("OK", result?.KittyReply?.Status);
+        Assert.AreEqual("Term(1)", result?.TerminalIdentity);
+        Assert.IsTrue(result?.SynchronizedOutputSupported);
+        Assert.IsTrue(result?.SupportsSixel);
+    }
+
+    [TestMethod]
+    public void Decode_IdlePollWithoutPendingProbeFlushesPartialSequence()
+    {
+        using var decoder = new VtInputDecoder();
+        using var broadcaster = new TerminalEventBroadcaster();
+        var graphics = new TerminalGraphicsProbeCoordinator();
+
+        // Alt+[ sends ESC [. Without a probe it must not wait for the rest of a CSI and turn the next key into an arrow.
+        decoder.Decode("\x1b[", false, null, broadcaster, graphicsProbeCoordinator: graphics);
+        decoder.Decode([], true, null, broadcaster, graphicsProbeCoordinator: graphics, isIdlePoll: true);
+        decoder.Decode("A", false, null, broadcaster, graphicsProbeCoordinator: graphics);
+
+        Assert.IsTrue(broadcaster.TryReadEvent(out var key));
+        Assert.AreEqual('A', ((TerminalKeyEvent)key).Char);
+        Assert.AreNotEqual(TerminalKey.Up, ((TerminalKeyEvent)key).Key);
+        Assert.IsTrue(broadcaster.TryReadEvent(out var text));
+        Assert.AreEqual("A", ((TerminalTextEvent)text).Text);
+        Assert.IsFalse(broadcaster.TryReadEvent(out _));
+    }
+
+    [TestMethod]
     public void Decode_KeyboardReplyAfterDa1DoesNotEnableKeyboard()
     {
         using var decoder = new VtInputDecoder();

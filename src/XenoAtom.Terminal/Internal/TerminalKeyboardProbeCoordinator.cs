@@ -91,9 +91,9 @@ internal sealed class TerminalKeyboardProbeCoordinator
         {
             // A positive keyboard reply can arrive after the startup deadline.
             // It still belongs to the original query until that query's DA1.
-            if (_awaitingDa1)
+            if (_awaitingDa1 && token.Parameters.Length == 1 && VtInputDecoder.HasReportParameters(token))
             {
-                _flags = token.Parameters.Length > 0 ? Math.Max(0, token.Parameters[0]) : 0;
+                _flags = token.Parameters[0];
             }
         }
         return true;
@@ -108,7 +108,7 @@ internal sealed class TerminalKeyboardProbeCoordinator
 
         lock (_sync)
         {
-            if (!_awaitingDa1 || token.Parameters.Length == 0)
+            if (!_awaitingDa1 || !VtInputDecoder.HasReportParameters(token))
             {
                 return false;
             }

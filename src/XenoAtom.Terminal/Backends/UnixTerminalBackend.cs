@@ -1107,7 +1107,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
         try
         {
             _kittyKeyboardEnableAttempted = false;
-            TryEnableKittyKeyboard(decoder, bytes, chars, cancellationToken);
+            TryEnableKittyKeyboard(decoder, utf8Decoder, bytes, chars, cancellationToken);
             ready?.TrySetResult();
 
             while (!cancellationToken.IsCancellationRequested)
@@ -1119,7 +1119,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
                 if (pollResult == 0)
                 {
                     // Flush pending partial sequences (notably ESC-as-a-key) after an idle period.
-                    decoder.Decode(ReadOnlySpan<char>.Empty, isFinalChunk: true, _inputOptions, _events, _cursorPositionReportHandler, _graphicsProbeCoordinator, _keyboardProbeCoordinator);
+                    decoder.Decode(ReadOnlySpan<char>.Empty, isFinalChunk: true, _inputOptions, _events, _cursorPositionReportHandler, _graphicsProbeCoordinator, _keyboardProbeCoordinator, isIdlePoll: true);
                     continue;
                 }
 
@@ -1169,7 +1169,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
         decoder.Decode(ReadOnlySpan<char>.Empty, isFinalChunk: true, _inputOptions, _events, _cursorPositionReportHandler, _graphicsProbeCoordinator, _keyboardProbeCoordinator);
     }
 
-    private unsafe void TryEnableKittyKeyboard(VtInputDecoder decoder, byte[] bytes, char[] chars, CancellationToken cancellationToken)
+    private unsafe void TryEnableKittyKeyboard(VtInputDecoder decoder, Decoder utf8Decoder, byte[] bytes, char[] chars, CancellationToken cancellationToken)
     {
         if (_kittyKeyboardEnabled || !Capabilities.AnsiEnabled || Capabilities.IsInputRedirected || Capabilities.IsOutputRedirected)
         {
@@ -1178,7 +1178,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
 
         if (_kittyKeyboardSupported is null)
         {
-            _kittyKeyboardSupported = TryProbeKittyKeyboard(decoder, bytes, chars, cancellationToken);
+            _kittyKeyboardSupported = TryProbeKittyKeyboard(decoder, utf8Decoder, bytes, chars, cancellationToken);
         }
 
         TryEnableKnownKittyKeyboard(cancellationToken);
@@ -1229,7 +1229,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
         }
     }
 
-    private unsafe bool? TryProbeKittyKeyboard(VtInputDecoder decoder, byte[] bytes, char[] chars, CancellationToken cancellationToken)
+    private unsafe bool? TryProbeKittyKeyboard(VtInputDecoder decoder, Decoder utf8Decoder, byte[] bytes, char[] chars, CancellationToken cancellationToken)
     {
         var deadline = Environment.TickCount64 + 250;
         while (!_outputLock.TryEnter())
@@ -1266,8 +1266,7 @@ internal sealed class UnixTerminalBackend : ITerminalBackend, ITerminalGraphicsP
         }
 
         var pollFd = new LibC.PollFd { fd = LibC.STDIN_FILENO, events = LibC.POLLIN, revents = 0 };
-        var utf8Decoder = Encoding.UTF8.GetDecoder();
-
+        // A UTF-8 character may straddle the last probe read and the first regular read.
         try
         {
             while (!cancellationToken.IsCancellationRequested && Environment.TickCount64 < deadline)

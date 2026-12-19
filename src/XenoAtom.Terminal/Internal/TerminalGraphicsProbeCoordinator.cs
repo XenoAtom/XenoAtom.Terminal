@@ -10,7 +10,6 @@ namespace XenoAtom.Terminal.Internal;
 internal sealed class TerminalGraphicsProbeCoordinator
 {
     private readonly object _sync = new();
-    private readonly List<string> _diagnostics = new(4);
     private PixelReports _pixelReports;
     private int _pixelGeometryVersion;
     private TerminalSize? _observedGeometrySize;
@@ -74,8 +73,6 @@ internal sealed class TerminalGraphicsProbeCoordinator
         }
     }
 
-    public IReadOnlyList<string> Diagnostics => _diagnostics;
-
     private SupportRequest? _supportRequest;
     private static int s_nextImageId;
 
@@ -86,6 +83,20 @@ internal sealed class TerminalGraphicsProbeCoordinator
             lock (_sync)
             {
                 return _inputGeneration;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets whether a probe batch was sent and its DA1 fence has not arrived yet.
+    /// </summary>
+    public bool IsAwaitingReplies
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _supportRequest is { FenceReceived: false };
             }
         }
     }
@@ -276,6 +287,8 @@ internal sealed class TerminalGraphicsProbeCoordinator
                 else
                 {
                     request.Completion.TrySetException(error);
+                    // All waiters may already have canceled; observers still receive the original fault.
+                    _ = request.Completion.Task.Exception;
                 }
                 request.Released.TrySetResult();
             }
@@ -307,7 +320,8 @@ internal sealed class TerminalGraphicsProbeCoordinator
                 lock (_sync)
                 {
                     if (_supportRequest is { ImageId: > 0 } request &&
-                        !request.FenceReceived && kittyReply.ImageId is { } id)
+                        !request.FenceReceived && kittyReply.ImageId is { } id &&
+                        KittyFeatureQueries.IsProbeReply(kittyReply))
                     {
                         if (id == request.ImageId)
                         {
@@ -323,7 +337,6 @@ internal sealed class TerminalGraphicsProbeCoordinator
                     }
                 }
                 LastKittyReply = kittyReply;
-                _diagnostics.Add($"Consumed Kitty graphics reply: {kittyReply.Status}.");
                 return true;
             case AnsiStringControlToken { Kind: AnsiStringControlKind.Dcs } identity when TryConsumeIdentity(identity.Data):
                 return true;
@@ -346,6 +359,14 @@ internal sealed class TerminalGraphicsProbeCoordinator
             return false;
         }
 
+        foreach (var character in data)
+        {
+            if (char.IsControl(character))
+            {
+                return false;
+            }
+        }
+
         lock (_sync)
         {
             if (_supportRequest is not { ImageId: > 0 } request || request.FenceReceived)
@@ -361,7 +382,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
     private bool TryConsumeSynchronizedOutput(CsiToken token)
     {
         if (token.Intermediates != "$" || token.Parameters.Length != 2 || token.Parameters[0] != 2026 ||
-            token.Parameters[1] is < 0 or > 4)
+            token.Parameters[1] is < 0 or > 4 || !VtInputDecoder.HasReportParameters(token))
         {
             return false;
         }
@@ -386,7 +407,7 @@ internal sealed class TerminalGraphicsProbeCoordinator
 
     private bool TryConsumeDeviceAttributes(CsiToken token)
     {
-        if (token.Parameters.Length == 0)
+        if (!VtInputDecoder.HasReportParameters(token))
         {
             return false;
         }
@@ -417,7 +438,9 @@ internal sealed class TerminalGraphicsProbeCoordinator
             }
             var sixel = false;
             var regis = false;
-            for (var index = 1; index < token.Parameters.Length; index++)
+            // A two-field VT100 reply uses an option bit mask, not a VT2xx feature list.
+            var vt100Mask = token.Parameters is [1, <= 7];
+            for (var index = 1; !vt100Mask && index < token.Parameters.Length; index++)
             {
                 sixel |= token.Parameters[index] == 4;
                 regis |= token.Parameters[index] == 3;
@@ -457,16 +480,18 @@ internal sealed class TerminalGraphicsProbeCoordinator
     private bool TryConsumePixelMetricReply(CsiToken token)
     {
         if (token.Final != 't' || token.PrivateMarker is not null || token.Intermediates.Length != 0 ||
-            token.Parameters.Length < 3 || token.Parameters[0] is not (4 or 6 or 8) ||
-            token.Parameters[1] <= 0 || token.Parameters[2] <= 0)
+            token.Parameters.Length != 3 || token.Parameters[0] is not (4 or 6 or 8) ||
+            token.Parameters[1] <= 0 || token.Parameters[2] <= 0 || !VtInputDecoder.HasReportParameters(token))
         {
             return false;
         }
 
         lock (_sync)
         {
-            // An in-flight query may still receive reports for the previous size.
-            if (_supportRequest is { GeometryInvalidated: true, FenceReceived: false })
+            // Once input has started, late reports must not change the grid used
+            // to validate the next resize or combine with another batch.
+            if (_inputGeneration != 0 &&
+                _supportRequest is not { RequestsPixels: true, GeometryInvalidated: false, FenceReceived: false })
             {
                 return true;
             }

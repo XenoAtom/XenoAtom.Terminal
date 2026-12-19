@@ -40,6 +40,31 @@ internal static class KittyFeatureQueries
         return builder.ToString();
     }
 
+    // Reject echoed commands, placement/image-number acknowledgments and duplicate IDs.
+    // The ANSI parser otherwise accepts any of these with a matching first i= field.
+    internal static bool IsProbeReply(AnsiKittyGraphicsReply reply)
+    {
+        var parameters = reply.Parameters.AsSpan();
+        var hasId = false;
+        foreach (var range in parameters.Split(','))
+        {
+            var field = parameters[range];
+            if (field is ['a' or 'p' or 'I', '=', ..])
+            {
+                return false;
+            }
+            if (field is ['i', '=', ..])
+            {
+                if (hasId)
+                {
+                    return false;
+                }
+                hasId = true;
+            }
+        }
+        return hasId;
+    }
+
     internal static TerminalGraphicsProbeResult Apply(
         TerminalGraphicsProbeResult result, int offset, AnsiKittyGraphicsReply reply)
     {
@@ -140,9 +165,9 @@ internal static class KittyFeatureQueries
         foreach (var range in parameters.Split(','))
         {
             var field = parameters[range];
-            if (field.Length >= 3 && field[0] == key && field[1] == '=')
+            if (field.Length >= 2 && field[0] == key && field[1] == '=')
             {
-                if (!value.IsEmpty)
+                if (field.Length == 2 || !value.IsEmpty)
                 {
                     return default;
                 }

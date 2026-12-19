@@ -1107,7 +1107,10 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
     TerminalProbeWriteResult ITerminalGraphicsProbeBackend.WriteGraphicsProbe(string sequence)
     {
         ArgumentNullException.ThrowIfNull(sequence);
-        if (!Capabilities.AnsiEnabled || Capabilities.IsOutputRedirected || Capabilities.IsInputRedirected)
+        // A scope or a failed mode restore/restart can leave VT input off despite the initial opt-in.
+        if (!Capabilities.AnsiEnabled || Capabilities.IsOutputRedirected || Capabilities.IsInputRedirected ||
+            !_useVtInputDecoder || !Win32Console.GetConsoleMode(_inputHandle, out var mode) ||
+            (mode & Win32Console.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0)
         {
             return TerminalProbeWriteResult.NotSent;
         }
@@ -1539,7 +1542,7 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
             var wait = Win32Console.WaitForSingleObject(_inputHandle, 50);
             if (wait == Win32Console.WAIT_TIMEOUT)
             {
-                vtDecoder?.Decode(ReadOnlySpan<char>.Empty, isFinalChunk: true, _inputOptions, _events, graphicsProbeCoordinator: _graphicsProbeCoordinator);
+                vtDecoder?.Decode(ReadOnlySpan<char>.Empty, isFinalChunk: true, _inputOptions, _events, graphicsProbeCoordinator: _graphicsProbeCoordinator, isIdlePoll: true);
                 continue;
             }
 

@@ -41,6 +41,10 @@ public sealed class TerminalGraphicsService
         return Capabilities;
     }
 
+    /// <summary>Probes graphics and synchronized output using the running VT input decoder.</summary>
+    /// <returns>The collected replies, or null when no batch is started or input stops.</returns>
+    public ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync() => QuerySupportAsync(CancellationToken.None);
+
     /// <summary>
     /// Probes primary device attributes, Kitty graphics, and synchronized output through the running VT input decoder.
     /// </summary>
@@ -54,7 +58,7 @@ public sealed class TerminalGraphicsService
     /// Compatible concurrent probes share a batch. Cancellation stops only the caller's wait.
     /// </remarks>
     /// <exception cref="OperationCanceledException">The caller canceled the query.</exception>
-    public async ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(CancellationToken cancellationToken = default)
+    public async ValueTask<TerminalGraphicsProbeResult?> QuerySupportAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var capabilities = _terminal.Capabilities;
@@ -68,6 +72,10 @@ public sealed class TerminalGraphicsService
         return await _terminal.SendGraphicsProbeAsync(backend, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Queries synchronized output without probing image protocols.</summary>
+    /// <returns>Whether mode 2026 can be toggled, or null if unknown.</returns>
+    public ValueTask<bool?> QuerySynchronizedOutputAsync() => QuerySynchronizedOutputAsync(CancellationToken.None);
+
     /// <summary>
     /// Queries synchronized output through the running VT decoder without probing image protocols.
     /// </summary>
@@ -75,7 +83,7 @@ public sealed class TerminalGraphicsService
     /// <returns>Whether mode 2026 can be toggled, or null when the decoder or probe is unavailable or no mode support could be determined.</returns>
     /// <remarks>This explicit mode query is independent of the image-probing policy. Compatible concurrent probes share a batch. Cancellation stops only the caller's wait.</remarks>
     /// <exception cref="OperationCanceledException">The caller canceled the query.</exception>
-    public async ValueTask<bool?> QuerySynchronizedOutputAsync(CancellationToken cancellationToken = default)
+    public async ValueTask<bool?> QuerySynchronizedOutputAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var capabilities = _terminal.Capabilities;
