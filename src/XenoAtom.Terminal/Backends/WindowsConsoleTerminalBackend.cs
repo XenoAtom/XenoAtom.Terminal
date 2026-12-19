@@ -19,7 +19,7 @@ namespace XenoAtom.Terminal.Backends;
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITerminalGraphicsProbeBackend
 {
-    private readonly Lock _inputLock = new();
+    private readonly TerminalInputWorker _inputWorker = new();
     private readonly WindowsConsoleModeState _consoleModeState = new();
     private readonly TerminalEventBroadcaster _events = new();
     private readonly TerminalGraphicsProbeCoordinator _graphicsProbeCoordinator = new();
@@ -31,9 +31,6 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
 
     private nint _inputHandle;
     private nint _outputHandle;
-
-    private Task? _inputTask;
-    private CancellationTokenSource? _inputCts;
 
     private bool _useVtInputDecoder;
     private readonly int[] _vtMouseModeCounts = new int[4];
@@ -1107,23 +1104,27 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
         Error.Flush();
     }
 
-    bool ITerminalGraphicsProbeBackend.TryWriteGraphicsProbe(string sequence)
+    TerminalProbeWriteResult ITerminalGraphicsProbeBackend.WriteGraphicsProbe(string sequence)
     {
         ArgumentNullException.ThrowIfNull(sequence);
-        if (!Capabilities.AnsiEnabled || Capabilities.IsOutputRedirected || Capabilities.IsInputRedirected)
+        // A scope or a failed mode restore/restart can leave VT input off despite the initial opt-in.
+        if (!Capabilities.AnsiEnabled || Capabilities.IsOutputRedirected || Capabilities.IsInputRedirected ||
+            !_useVtInputDecoder || !Win32Console.GetConsoleMode(_inputHandle, out var mode) ||
+            (mode & Win32Console.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0)
         {
-            return false;
+            return TerminalProbeWriteResult.NotSent;
         }
 
         try
         {
             Out.Write(sequence);
             Out.Flush();
-            return true;
+            return TerminalProbeWriteResult.Sent;
         }
         catch
         {
-            return false;
+            // Write or Flush can throw after delivering some or all of the query.
+            return TerminalProbeWriteResult.Uncertain;
         }
     }
 
@@ -1273,7 +1274,7 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
         var rank = ModeRank(mode);
         if (rank > 0)
         {
-            lock (_inputLock)
+            lock (_inputWorker.Sync)
             {
                 _vtMouseModeCounts[rank]++;
                 UpdateVtMouseMode();
@@ -1285,7 +1286,7 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
             try { Win32Console.SetConsoleMode(_inputHandle, previousMode); } catch { }
             if (rank > 0)
             {
-                lock (_inputLock)
+                lock (_inputWorker.Sync)
                 {
                     if (_vtMouseModeCounts[rank] > 0)
                     {
@@ -1368,7 +1369,7 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
             return NoOpScopeOrThrow();
         }
 
-        lock (_inputLock)
+        lock (_inputWorker.Sync)
         {
             if (Interlocked.Increment(ref _bracketedPasteRefCount) == 1)
             {
@@ -1377,7 +1378,7 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
 
             return TerminalScope.Create(() =>
             {
-                lock (_inputLock)
+                lock (_inputWorker.Sync)
                 {
                     if (Interlocked.Decrement(ref _bracketedPasteRefCount) == 0)
                     {
@@ -1458,93 +1459,58 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
 
     TerminalGraphicsProbeCoordinator ITerminalGraphicsProbeBackend.GraphicsProbeCoordinator => _graphicsProbeCoordinator;
 
+    Task ITerminalGraphicsProbeBackend.VtInputReady => _inputWorker.Ready;
+
+    bool ITerminalGraphicsProbeBackend.SupportsVtGraphicsReplies => _useVtInputDecoder;
+
     /// <inheritdoc />
-    public bool IsInputRunning
-    {
-        get
-        {
-            lock (_inputLock)
-            {
-                return _inputTask is not null;
-            }
-        }
-    }
+    public bool IsInputRunning => _inputWorker.IsRunning;
 
     /// <inheritdoc />
     public void StartInput(TerminalInputOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        var applyMode = false;
-
-        lock (_inputLock)
+        if (IsInvalidHandle(_inputHandle))
         {
-            if (_inputTask is not null)
+            if (_options?.StrictMode == true)
             {
-                _inputOptions = options;
-                UpdateCancelKeyPressHook();
-                applyMode = true;
+                throw new NotSupportedException("Console input handle is not available.");
             }
-            else if (IsInvalidHandle(_inputHandle))
-            {
-                if (_options?.StrictMode == true)
-                {
-                    throw new NotSupportedException("Console input handle is not available.");
-                }
-                return;
-            }
-            else
-            {
-                _inputOptions = options;
-                UpdateCancelKeyPressHook();
-                _inputCts = new CancellationTokenSource();
-                _inputTask = Task.Run(() => InputLoop(_inputCts.Token), _inputCts.Token);
-            }
-        }
-
-        if (applyMode)
-        {
-            PrepareInputMode();
-        }
-    }
-
-    /// <inheritdoc />
-    public async Task StopInputAsync(CancellationToken cancellationToken)
-    {
-        Task? task;
-        CancellationTokenSource? cts;
-
-        lock (_inputLock)
-        {
-            task = _inputTask;
-            cts = _inputCts;
-            _inputTask = null;
-            _inputCts = null;
-        }
-
-        if (task is null)
-        {
-            _consoleModeState.RestoreInputMode(_inputHandle);
             return;
         }
 
-        cts!.Cancel();
-        try
-        {
-            await task.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            cts.Dispose();
-            // Restore after the input loop has stopped: a loop that was just starting could otherwise
-            // capture and change the mode again (PrepareInputMode) after it has been restored.
-            _consoleModeState.RestoreInputMode(_inputHandle);
-        }
-
-        RemoveCancelKeyPressHook();
+        _inputWorker.Start(
+            running =>
+            {
+                _inputOptions = options;
+                UpdateCancelKeyPressHook();
+                if (running)
+                {
+                    PrepareInputMode();
+                }
+                else
+                {
+                    _graphicsProbeCoordinator.BeginInput();
+                }
+            },
+            InputLoop,
+            () =>
+            {
+                try
+                {
+                    _consoleModeState.RestoreInputMode(_inputHandle);
+                }
+                finally
+                {
+                    _graphicsProbeCoordinator.EndInput();
+                    RemoveCancelKeyPressHook();
+                }
+            });
     }
+
+    /// <inheritdoc />
+    public Task StopInputAsync(CancellationToken cancellationToken) =>
+        _inputWorker.StopAsync(cancellationToken, () => _consoleModeState.RestoreInputMode(_inputHandle));
 
     /// <inheritdoc />
     public bool TryReadEvent(out TerminalEvent ev) => _events.TryReadEvent(out ev);
@@ -1555,16 +1521,19 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
     /// <inheritdoc />
     public IAsyncEnumerable<TerminalEvent> ReadEventsAsync(CancellationToken cancellationToken) => _events.ReadEventsAsync(cancellationToken);
 
-    private unsafe void InputLoop(CancellationToken cancellationToken)
+    private unsafe void InputLoop(CancellationToken cancellationToken, TaskCompletionSource? ready)
     {
-        if (IsInvalidHandle(_inputHandle))
+        lock (_inputWorker.Sync)
         {
-            return;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            PrepareInputMode();
         }
 
-        PrepareInputMode();
-
         using var vtDecoder = _useVtInputDecoder ? new VtInputDecoder() : null;
+        ready?.TrySetResult();
 
         const uint bufferLength = 32;
         var buffer = stackalloc Win32Console.INPUT_RECORD[(int)bufferLength];
@@ -1573,7 +1542,7 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
             var wait = Win32Console.WaitForSingleObject(_inputHandle, 50);
             if (wait == Win32Console.WAIT_TIMEOUT)
             {
-                vtDecoder?.Decode(ReadOnlySpan<char>.Empty, isFinalChunk: true, _inputOptions, _events, graphicsProbeCoordinator: _graphicsProbeCoordinator);
+                vtDecoder?.Decode(ReadOnlySpan<char>.Empty, isFinalChunk: true, _inputOptions, _events, graphicsProbeCoordinator: _graphicsProbeCoordinator, isIdlePoll: true);
                 continue;
             }
 
@@ -1912,6 +1881,7 @@ internal sealed class WindowsConsoleTerminalBackend : ITerminalBackend, ITermina
         }
 
         _lastPublishedResizeSize = size;
+        _graphicsProbeCoordinator.ObservePixelGeometrySize(GetSize());
         _events.Publish(new TerminalResizeEvent { Size = size });
     }
 

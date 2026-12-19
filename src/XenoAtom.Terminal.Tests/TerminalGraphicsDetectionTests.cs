@@ -217,13 +217,13 @@ public class TerminalGraphicsDetectionTests
     {
         var output = new StringWriter();
         var options = new TerminalOptions();
-        options.Graphics.ProbeTimeout = TimeSpan.FromMilliseconds(1);
+        options.Graphics.ProbeTimeout = TimeSpan.Zero;
         Terminal.Initialize(new VirtualTerminalBackend(outWriter: output, errorWriter: TextWriter.Null), options);
 
         var metrics = await Terminal.Graphics.QueryPixelMetricsAsync();
 
         Assert.IsNull(metrics);
-        Assert.AreEqual("\u001b[14t\u001b[16t\u001b[18t", output.ToString());
+        Assert.AreEqual("\u001b[14t\u001b[16t\u001b[18t\u001b[c", output.ToString());
     }
 
     [TestMethod]

@@ -25,6 +25,11 @@ public sealed class TerminalGraphicsOptions
     public bool DisableProbing { get; set; }
 
     /// <summary>
+    /// Gets or sets whether to discover VT capabilities in the background when input starts.
+    /// </summary>
+    public bool DiscoverOnInputStart { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether environment heuristics may enable graphics.
     /// </summary>
     public bool AllowHeuristicEnablement { get; set; } = true;
@@ -35,9 +40,24 @@ public sealed class TerminalGraphicsOptions
     public bool AllowMultiplexerPassthrough { get; set; } = true;
 
     /// <summary>
-    /// Gets or sets the timeout budget for active probes.
+    /// Gets or sets the timeout budget for input readiness, output contention and replies to active probes.
     /// </summary>
-    public TimeSpan ProbeTimeout { get; set; } = TimeSpan.FromMilliseconds(250);
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative (other than infinite) or exceeds the supported timer range.</exception>
+    public TimeSpan ProbeTimeout
+    {
+        get => _probeTimeout;
+        set
+        {
+            if (value != Timeout.InfiniteTimeSpan &&
+                (value < TimeSpan.Zero || value.TotalMilliseconds > uint.MaxValue - 1))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value));
+            }
+            _probeTimeout = value;
+        }
+    }
+
+    private TimeSpan _probeTimeout = TimeSpan.FromMilliseconds(250);
 
     /// <summary>
     /// Gets or sets forced pixel metrics to use instead of probing or environment-derived metrics.

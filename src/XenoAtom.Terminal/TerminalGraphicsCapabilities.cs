@@ -48,6 +48,11 @@ public sealed class TerminalGraphicsCapabilities
     public bool SupportsStaticImages { get; init; }
 
     /// <summary>
+    /// Gets a value indicating whether primary device attributes advertised ReGIS graphics.
+    /// </summary>
+    public bool SupportsRegis { get; init; }
+
+    /// <summary>
     /// Gets a value indicating whether repeated frame updates are expected to be usable.
     /// </summary>
     public bool SupportsRealTimeUpdates { get; init; }
@@ -105,7 +110,20 @@ public sealed class TerminalGraphicsCapabilities
     /// <summary>
     /// Gets the detected or forced terminal pixel metrics, if known.
     /// </summary>
-    public TerminalPixelMetrics? PixelMetrics { get; init; }
+    public TerminalPixelMetrics? PixelMetrics
+    {
+        get => _pixelMetrics;
+        init => _pixelMetrics = value;
+    }
+
+    private TerminalPixelMetrics? _pixelMetrics;
+
+    internal TerminalGraphicsCapabilities WithPixelMetrics(TerminalPixelMetrics? metrics)
+    {
+        var copy = (TerminalGraphicsCapabilities)MemberwiseClone();
+        copy._pixelMetrics = metrics;
+        return copy;
+    }
 
     /// <summary>
     /// Gets a short description of the source used for detection.

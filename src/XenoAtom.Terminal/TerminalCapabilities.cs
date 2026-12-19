@@ -54,6 +54,23 @@ public sealed class TerminalCapabilities
     public bool SupportsPrivateModes { get; init; }
 
     /// <summary>
+    /// Gets whether DEC private mode 2026 can be toggled, or null until confirmed by a reply.
+    /// </summary>
+    public bool? SynchronizedOutputSupported
+    {
+        get => _synchronizedOutputSupported;
+        init => _synchronizedOutputSupported = value;
+    }
+
+    /// <summary>
+    /// Gets whether to emit synchronized output markers, falling back to the private-mode policy
+    /// when the terminal has not reported support.
+    /// </summary>
+    public bool SupportsSynchronizedOutput => SupportsPrivateModes && SynchronizedOutputSupported != false;
+
+    private bool? _synchronizedOutputSupported;
+
+    /// <summary>
     /// Gets a value indicating whether raw/cbreak input modes are supported.
     /// </summary>
     public bool SupportsRawMode { get; init; }
@@ -165,5 +182,26 @@ public sealed class TerminalCapabilities
     /// <summary>
     /// Gets detected terminal graphics capabilities.
     /// </summary>
-    public TerminalGraphicsCapabilities Graphics { get; init; } = TerminalGraphicsCapabilities.None;
+    public TerminalGraphicsCapabilities Graphics
+    {
+        get => _graphics;
+        init => _graphics = value;
+    }
+
+    private TerminalGraphicsCapabilities _graphics = TerminalGraphicsCapabilities.None;
+
+    /// <summary>
+    /// Gets the accumulated observations from live VT capability queries, when available.
+    /// </summary>
+    public TerminalGraphicsProbeResult? VtProbe { get; private set; }
+
+    internal TerminalCapabilities WithProbedCapabilities(TerminalGraphicsCapabilities graphics, bool? synchronizedOutputSupported,
+        TerminalGraphicsProbeResult? vtProbe)
+    {
+        var copy = (TerminalCapabilities)MemberwiseClone();
+        copy._graphics = graphics;
+        copy._synchronizedOutputSupported = synchronizedOutputSupported;
+        copy.VtProbe = vtProbe;
+        return copy;
+    }
 }

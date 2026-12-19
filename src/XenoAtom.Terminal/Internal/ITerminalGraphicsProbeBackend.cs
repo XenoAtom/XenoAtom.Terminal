@@ -8,5 +8,16 @@ internal interface ITerminalGraphicsProbeBackend
 {
     TerminalGraphicsProbeCoordinator GraphicsProbeCoordinator { get; }
 
-    bool TryWriteGraphicsProbe(string sequence);
+    bool SupportsVtGraphicsReplies => true;
+
+    Task VtInputReady => Task.CompletedTask;
+
+    TerminalProbeWriteResult WriteGraphicsProbe(string sequence);
+}
+
+internal enum TerminalProbeWriteResult
+{
+    NotSent,
+    Sent,
+    Uncertain,
 }

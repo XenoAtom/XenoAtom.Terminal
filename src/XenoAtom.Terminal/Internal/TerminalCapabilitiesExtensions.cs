@@ -18,6 +18,7 @@ internal static class TerminalCapabilitiesExtensions
             SupportsMouse = capabilities.SupportsMouse,
             SupportsBracketedPaste = capabilities.SupportsBracketedPaste,
             SupportsPrivateModes = capabilities.SupportsPrivateModes,
+            SynchronizedOutputSupported = capabilities.SynchronizedOutputSupported,
             SupportsRawMode = capabilities.SupportsRawMode,
             SupportsCursorPositionGet = capabilities.SupportsCursorPositionGet,
             SupportsCursorPositionSet = capabilities.SupportsCursorPositionSet,

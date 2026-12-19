@@ -188,7 +188,8 @@ public static class TerminalGraphicsExtensions
         var service = new TerminalImageEncodingService(rasterizer, options.SixelOptions);
         var encoded = await service.EncodeFrameAsync(frame, encodeRequest, options.Cache, cancellationToken).ConfigureAwait(false);
 
-        terminal.WriteAtomic(writer => WriteDirectImage(writer, encoded, options));
+        var synchronizedOutput = terminal.Capabilities.SupportsSynchronizedOutput;
+        terminal.WriteAtomic(writer => WriteDirectImage(writer, encoded, options, synchronizedOutput));
         terminal.Flush();
         return encoded;
     }
@@ -234,7 +235,7 @@ public static class TerminalGraphicsExtensions
         terminal.Flush();
     }
 
-    private static void WriteDirectImage(AnsiWriter writer, TerminalEncodedImage image, TerminalImageWriteOptions options)
+    private static void WriteDirectImage(AnsiWriter writer, TerminalEncodedImage image, TerminalImageWriteOptions options, bool synchronizedOutput)
     {
         if (!options.ReserveCellArea)
         {
@@ -242,14 +243,20 @@ public static class TerminalGraphicsExtensions
             return;
         }
 
-        writer.PrivateMode(2026, enabled: true);
+        if (synchronizedOutput)
+        {
+            writer.PrivateMode(2026, enabled: true);
+        }
         writer.SaveCursor();
         ClearDirectImageRegion(writer, image.CellSize);
         writer.RestoreCursor();
         WriteEncodedImage(writer, image, options.MaxPayloadChunkBytes);
         writer.RestoreCursor();
         writer.NextLine(Math.Max(1, image.CellSize.Height));
-        writer.PrivateMode(2026, enabled: false);
+        if (synchronizedOutput)
+        {
+            writer.PrivateMode(2026, enabled: false);
+        }
     }
 
     private static void ClearDirectImageRegion(AnsiWriter writer, TerminalImageSize cellSize)

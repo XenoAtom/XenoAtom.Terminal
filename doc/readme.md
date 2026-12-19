@@ -252,6 +252,56 @@ Terminal.WriteAtomic(w =>
 
 ### Terminal graphics and inline images
 
+Use `await terminal.Graphics.RefreshCapabilitiesAsync(cancellationToken)` to confirm graphics support
+through a running VT input decoder. Positive replies update both `terminal.Graphics.Capabilities` and
+`terminal.Capabilities.Graphics`. DA1 can advertise Sixel and ReGIS. A matching Kitty success reply
+confirms Kitty support. ReGIS is reported as a capability flag. Missing replies preserve existing
+capabilities, and explicit graphics policy still takes precedence.
+
+Set `TerminalOptions.Graphics.DiscoverOnInputStart` to let a terminal instance schedule this
+refresh in the background when input starts (off by default). On Windows, queries require active VT input;
+use `TerminalWindowsVtInputDecoderMode.Enabled` to request it. Discovery waits for input initialization, including
+any keyboard negotiation, before sending the query. Rendering can proceed with the initial
+capabilities, and stopping input cancels a pending discovery. On Unix, a valid late Kitty
+keyboard reply can enable extended keys after the initial keyboard probe has timed out.
+
+For access to the individual replies, use
+`await terminal.Graphics.QuerySupportAsync(cancellationToken)` to request primary device attributes
+and a correlated Kitty graphics reply. This also requests DEC private mode 2026. A report that the
+mode can be toggled enables synchronized output. A negative report suppresses new markers from
+`terminal.PrivateMode(2026, ...)` and direct image writes, but an open frame can still be closed.
+Raw `AnsiWriter` calls do not apply this policy; check `terminal.Capabilities.SupportsSynchronizedOutput`.
+If DA1 arrives without a mode report, synchronized output is considered unsupported. If the
+query times out without either reply, the previous capability or usual private-mode policy is preserved.
+Use `QuerySynchronizedOutputAsync()` to query mode 2026 without sending image queries.
+This explicit mode query ignores `Graphics.DisableProbing`, but setting
+`XENOATOM_TERMINAL_GRAPHICS_PROBING=0` disables all graphics service queries. All probe batches end
+with DA1. After a batch times out without DA1, subsequent batches are skipped until the untagged
+reply is drained. Compatible concurrent queries share a batch, and other queries wait for the
+active probe to finish. Canceling a caller cancels its wait independently of the shared probe.
+The probe timeout (default 250 ms) covers readiness, waiting for the output lock and reply collection.
+It cannot interrupt a synchronous write. Input shutdown waits for in-flight writes, and a native restart
+waits for the previous worker to restore its terminal modes.
+Cell size alone does not produce a geometry snapshot. Window dimensions and text rows and columns can establish
+cell size if the terminal omits the cell-size reply.
+The result includes the DA1 class and every feature code, reported pixel geometry and XTVERSION
+identity, and separate masks for known and supported Kitty graphics features. The Kitty queries use
+the protocol's optional feature reporting, with identity-based estimates for older Kitty versions.
+A plain Kitty success reply confirms transmission but leaves optional features unknown. Read the
+accumulated observations through `terminal.Capabilities.VtProbe`. Configured pixel geometry
+continues to take precedence in `terminal.Graphics.Capabilities.PixelMetrics`.
+
+Probed geometry is invalidated on resize, including when a resize occurs while a probe is pending. The next pixel query can refresh the geometry.
+
+The result distinguishes a DA1 reply from a timeout and
+reports any Kitty reply received before the fence. Keyboard and paste input stays on the normal
+event stream. Full and mode-only probes do not alter the decoder mode or start input.
+`QueryPixelMetricsAsync()` returns cached geometry when available. Otherwise, it can start input
+if `ImplicitStartInput` is enabled and a VT decoder is available.
+
+Applications that own an exclusive startup probe can call `terminal.ReplayStartupInput(events)`
+before starting the input reader to preserve captured events in order.
+
 `XenoAtom.Terminal` owns graphics capability detection and diagnostics. It does not decode images itself; direct image output is provided by the optional `XenoAtom.Terminal.Graphics` package.
 
 ```csharp

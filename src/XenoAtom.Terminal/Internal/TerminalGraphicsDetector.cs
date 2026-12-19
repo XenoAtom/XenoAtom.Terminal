@@ -35,6 +35,15 @@ internal static class TerminalGraphicsDetector
         "XENOATOM_TERMINAL_CELL_SIZE",
     ];
 
+    internal static bool IsProbingDisabled(TerminalGraphicsOptions options) =>
+        Environment.GetEnvironmentVariable("XENOATOM_TERMINAL_GRAPHICS_PROBING") is { } value && TryParseBool(value, out var enabled)
+            ? !enabled
+            : options.DisableProbing;
+
+    internal static bool IsProbingDisabledByEnvironment() =>
+        Environment.GetEnvironmentVariable("XENOATOM_TERMINAL_GRAPHICS_PROBING") is { } value &&
+        TryParseBool(value, out var enabled) && !enabled;
+
     public static IReadOnlyDictionary<string, string?> CaptureEnvironment()
     {
         var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
@@ -214,6 +223,64 @@ internal static class TerminalGraphicsDetector
         return supported;
     }
 
+    internal static TerminalGraphicsCapabilities ApplyProbeResult(
+        TerminalGraphicsCapabilities current,
+        TerminalGraphicsOptions options,
+        TerminalGraphicsProbeResult reply)
+    {
+        if (options.DisableGraphics || current.SupportState is TerminalGraphicsSupportState.Disabled or TerminalGraphicsSupportState.Forced)
+        {
+            return current;
+        }
+
+        // A missing reply is inconclusive. Keep capabilities discovered through earlier probes or heuristics.
+        var kittyConfirmed = reply.KittyReply?.Status == "OK";
+        // DA1 is used additively for Sixel: absent features leave environment
+        // heuristics in place, while an explicit Kitty error can revoke Kitty support.
+        var sixelConfirmed = reply.DeviceAttributesReceived && reply.SupportsSixel;
+        var regis = current.SupportsRegis || (reply.DeviceAttributesReceived && reply.SupportsRegis);
+        var hadKitty = current.SupportedProtocols.Contains(TerminalGraphicsProtocol.Kitty);
+        var addKitty = kittyConfirmed && !hadKitty;
+        var removeKitty = hadKitty && reply.KittyReply is not null && !kittyConfirmed;
+        var addSixel = sixelConfirmed && !current.SupportedProtocols.Contains(TerminalGraphicsProtocol.Sixel);
+        var confirmPreferred = current.SupportState != TerminalGraphicsSupportState.Confirmed &&
+            (current.PreferredProtocol == TerminalGraphicsProtocol.Kitty && kittyConfirmed ||
+             current.PreferredProtocol == TerminalGraphicsProtocol.Sixel && sixelConfirmed);
+
+        if (!addKitty && !removeKitty && !addSixel && !confirmPreferred && regis == current.SupportsRegis)
+        {
+            return current;
+        }
+
+        var supported = new List<TerminalGraphicsProtocol>(current.SupportedProtocols);
+        if (addKitty)
+        {
+            supported.Add(TerminalGraphicsProtocol.Kitty);
+        }
+        else if (removeKitty)
+        {
+            supported.Remove(TerminalGraphicsProtocol.Kitty);
+        }
+        if (addSixel)
+        {
+            supported.Add(TerminalGraphicsProtocol.Sixel);
+        }
+
+        var preferred = SelectPreferredProtocol(supported, options.ProtocolOrder);
+        var confirmed = preferred == TerminalGraphicsProtocol.Kitty && kittyConfirmed ||
+            preferred == TerminalGraphicsProtocol.Sixel && sixelConfirmed ||
+            preferred == current.PreferredProtocol && current.SupportState == TerminalGraphicsSupportState.Confirmed;
+        var state = preferred == TerminalGraphicsProtocol.None ? TerminalGraphicsSupportState.Unsupported
+            : confirmed ? TerminalGraphicsSupportState.Confirmed : current.SupportState;
+        if (!confirmed && state == TerminalGraphicsSupportState.Confirmed)
+        {
+            state = TerminalGraphicsSupportState.Heuristic;
+        }
+
+        return CreateSupported(preferred, supported, state, "probe", current.TerminalName,
+            current.IsMultiplexer, current.IsRemoteSession, current.PixelMetrics, current.Diagnostics, regis);
+    }
+
     private static TerminalGraphicsProtocol SelectPreferredProtocol(IReadOnlyList<TerminalGraphicsProtocol> supported, IReadOnlyList<TerminalGraphicsProtocol>? protocolOrder)
     {
         var order = protocolOrder is { Count: > 0 } ? protocolOrder : DefaultProtocolOrder;
@@ -258,7 +325,8 @@ internal static class TerminalGraphicsDetector
         bool isMultiplexer,
         bool isRemote,
         TerminalPixelMetrics? metrics,
-        List<string> diagnostics)
+        IReadOnlyList<string> diagnostics,
+        bool supportsRegis = false)
     {
         var caps = GetProtocolShape(preferred);
         return new TerminalGraphicsCapabilities
@@ -268,6 +336,7 @@ internal static class TerminalGraphicsDetector
             SupportState = state,
             PresentationModel = caps.PresentationModel,
             SupportsStaticImages = caps.SupportsStaticImages,
+            SupportsRegis = supportsRegis,
             SupportsRealTimeUpdates = caps.SupportsRealTimeUpdates,
             SupportsRetainedImages = caps.SupportsRetainedImages,
             SupportsRetainedPlacements = caps.SupportsRetainedPlacements,

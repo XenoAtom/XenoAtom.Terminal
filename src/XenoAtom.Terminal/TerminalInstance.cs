@@ -30,6 +30,7 @@ public sealed partial class TerminalInstance : IDisposable
 
     private bool _isDisposed;
     private bool _isInitialized;
+    private bool _synchronizedOutputActive;
 
     private ITerminalBackend? _backend;
     private TerminalOptions? _options;
@@ -56,6 +57,13 @@ public sealed partial class TerminalInstance : IDisposable
     private readonly TerminalClipboard _clipboard;
     private readonly TextReader _in;
     private TerminalGraphicsService? _graphics;
+    private readonly Lock _graphicsLock = new();
+    private GraphicsSnapshot? _graphicsSnapshot;
+    private readonly Lock _discoveryLock = new();
+    private CancellationTokenSource? _discoveryCancellation;
+    private Task? _discovery;
+    private int _inputStops;
+    private TaskCompletionSource? _probeWrite;
 
     private AnsiStyle _style = AnsiStyle.Default;
     private string? _readLineKillBuffer;
@@ -158,7 +166,138 @@ public sealed partial class TerminalInstance : IDisposable
     /// <summary>
     /// Gets the detected terminal capabilities as reported by the backend.
     /// </summary>
-    public TerminalCapabilities Capabilities => Backend.Capabilities;
+    public TerminalCapabilities Capabilities
+    {
+        get
+        {
+            var backend = Backend.Capabilities;
+            var snapshot = Volatile.Read(ref _graphicsSnapshot);
+            return snapshot is null ? backend :
+                ReferenceEquals(snapshot.Backend, backend) && !HasStaleGeometry(snapshot) ? snapshot.Capabilities :
+                GetUpdatedCapabilities();
+        }
+    }
+
+    private sealed record GraphicsSnapshot(TerminalCapabilities Backend, TerminalCapabilities Capabilities,
+        int GeometryVersion);
+
+    private int PixelGeometryVersion =>
+        (Backend as ITerminalGraphicsProbeBackend)?.GraphicsProbeCoordinator.PixelGeometryVersion ?? 0;
+
+    private bool HasStaleGeometry(GraphicsSnapshot snapshot) =>
+        snapshot.Capabilities.VtProbe?.PixelMetrics is not null && snapshot.GeometryVersion != PixelGeometryVersion;
+
+    internal TerminalGraphicsCapabilities GetGraphicsCapabilitiesForPixelQuery()
+    {
+        // A terminal can resize while its input loop is stopped. Check the
+        // actual grid here as well as handling resize events on the input thread.
+        var snapshot = Volatile.Read(ref _graphicsSnapshot);
+        if (snapshot?.Capabilities.VtProbe?.PixelMetrics is not null &&
+            Backend is ITerminalGraphicsProbeBackend probeBackend)
+        {
+            probeBackend.GraphicsProbeCoordinator.ObservePixelGeometrySize(Backend.GetSize());
+        }
+        return Capabilities.Graphics;
+    }
+
+    private TerminalCapabilities GetUpdatedCapabilities()
+    {
+        lock (_graphicsLock)
+        {
+            var backend = Backend.Capabilities;
+            if (_graphicsSnapshot is not { } snapshot)
+            {
+                return backend;
+            }
+
+            var staleGeometry = HasStaleGeometry(snapshot);
+            if (ReferenceEquals(snapshot.Backend, backend) && !staleGeometry)
+            {
+                return snapshot.Capabilities;
+            }
+
+            var graphics = snapshot.Capabilities.Graphics;
+            var observations = snapshot.Capabilities.VtProbe;
+            if (staleGeometry && observations is { } probe)
+            {
+                graphics = graphics.WithPixelMetrics(backend.Graphics.PixelMetrics);
+                observations = probe with { PixelMetrics = null };
+                if (observations == default(TerminalGraphicsProbeResult))
+                {
+                    observations = null;
+                }
+            }
+            return StoreProbedCapabilities(backend, graphics, snapshot.Capabilities.SynchronizedOutputSupported,
+                observations, staleGeometry ? PixelGeometryVersion : snapshot.GeometryVersion);
+        }
+    }
+
+    internal TerminalGraphicsProbeResult UpdateGraphicsCapabilities(TerminalGraphicsProbeResult result,
+        int? geometryVersion = null, TerminalSize? geometrySize = null)
+    {
+        lock (_graphicsLock)
+        {
+            var backend = Backend.Capabilities;
+            if (result.PixelMetrics is not null && geometrySize is { } expectedSize &&
+                Backend is ITerminalGraphicsProbeBackend probeBackend)
+            {
+                var actualSize = Backend.GetSize();
+                if (actualSize != expectedSize)
+                {
+                    probeBackend.GraphicsProbeCoordinator.ObservePixelGeometrySize(actualSize);
+                    result = result with { PixelMetrics = null };
+                }
+            }
+
+            var version = PixelGeometryVersion;
+            var current = GetUpdatedCapabilities();
+            if (geometryVersion is { } expectedVersion && expectedVersion != version)
+            {
+                result = result with { PixelMetrics = null };
+            }
+            var updated = TerminalGraphicsDetector.ApplyProbeResult(current.Graphics, Options.Graphics, result);
+            var synchronizedOutput = result.SynchronizedOutputSupported ?? current.SynchronizedOutputSupported;
+            if (Options.Graphics.ForcedPixelMetrics is null && backend.Graphics.PixelMetrics is null &&
+                result.PixelMetrics is { } pixels && updated.PixelMetrics != pixels)
+            {
+                updated = updated.WithPixelMetrics(pixels);
+            }
+
+            var previous = current.VtProbe.GetValueOrDefault();
+            var observations = result with
+            {
+                DeviceAttributesReceived = result.DeviceAttributesReceived || previous.DeviceAttributesReceived,
+                DeviceClass = result.DeviceClass ?? previous.DeviceClass,
+                DeviceFeatureCodes = result.DeviceFeatureCodes ?? previous.DeviceFeatureCodes,
+                SupportsSixel = result.DeviceAttributesReceived ? result.SupportsSixel : previous.SupportsSixel,
+                SupportsRegis = result.DeviceAttributesReceived ? result.SupportsRegis : previous.SupportsRegis,
+                KittyReply = result.KittyReply is { } kitty && kitty.Status != previous.KittyReply?.Status
+                    ? kitty
+                    : previous.KittyReply,
+                SynchronizedOutputSupported = result.SynchronizedOutputSupported ?? previous.SynchronizedOutputSupported,
+                PixelMetrics = result.PixelMetrics ?? previous.PixelMetrics,
+                TerminalIdentity = result.TerminalIdentity ?? previous.TerminalIdentity,
+                KnownKittyFeatures = result.KnownKittyFeatures | previous.KnownKittyFeatures,
+                SupportedKittyFeatures = result.SupportedKittyFeatures | (previous.SupportedKittyFeatures & ~result.KnownKittyFeatures),
+            };
+            var snapshot = observations == default ? (TerminalGraphicsProbeResult?)null : observations;
+            if (!ReferenceEquals(current.Graphics, updated) || synchronizedOutput != current.SynchronizedOutputSupported ||
+                snapshot != current.VtProbe)
+            {
+                StoreProbedCapabilities(backend, updated, synchronizedOutput, snapshot, version);
+            }
+            return result;
+        }
+    }
+
+    private TerminalCapabilities StoreProbedCapabilities(
+        TerminalCapabilities backend, TerminalGraphicsCapabilities graphics, bool? synchronizedOutputSupported,
+        TerminalGraphicsProbeResult? observations, int geometryVersion)
+    {
+        var capabilities = backend.WithProbedCapabilities(graphics, synchronizedOutputSupported, observations);
+        Volatile.Write(ref _graphicsSnapshot, new GraphicsSnapshot(backend, capabilities, geometryVersion));
+        return capabilities;
+    }
 
     /// <summary>
     /// Gets a value indicating whether the terminal appears interactive (not redirected).
@@ -175,7 +314,19 @@ public sealed partial class TerminalInstance : IDisposable
     /// <summary>
     /// Gets the current terminal size.
     /// </summary>
-    public TerminalSize Size => Backend.GetSize();
+    public TerminalSize Size
+    {
+        get
+        {
+            var backend = Backend;
+            var size = backend.GetSize();
+            if (backend is ITerminalGraphicsProbeBackend probeBackend)
+            {
+                probeBackend.GraphicsProbeCoordinator.ObservePixelGeometrySize(size);
+            }
+            return size;
+        }
+    }
 
     /// <summary>
     /// Gets a <see cref="TextReader"/> that reads from terminal input.
@@ -667,7 +818,14 @@ public sealed partial class TerminalInstance : IDisposable
 
         try
         {
-            _backend?.Dispose();
+            try
+            {
+                StopDiscoveryAsync().GetAwaiter().GetResult();
+            }
+            finally
+            {
+                _backend?.Dispose();
+            }
         }
         catch
         {
@@ -675,7 +833,9 @@ public sealed partial class TerminalInstance : IDisposable
         }
 
         _isInitialized = false;
+        _synchronizedOutputActive = false;
         _backend = null;
+        Volatile.Write(ref _graphicsSnapshot, null);
         _options = null;
         _rawOut = null;
         _rawError = null;
@@ -1120,35 +1280,303 @@ public sealed partial class TerminalInstance : IDisposable
     public bool IsInputRunning => Backend.IsInputRunning;
 
     /// <summary>
+    /// Queues events recovered by an exclusive startup probe, in their original order.
+    /// Call before starting input. Readers of the default event stream see these events first.
+    /// </summary>
+    /// <param name="events">The events captured by the startup probe.</param>
+    /// <exception cref="InvalidOperationException">Input is already running or stopping.</exception>
+    /// <exception cref="ArgumentNullException">An event in the span is null.</exception>
+    public void ReplayStartupInput(ReadOnlySpan<TerminalEvent> events)
+    {
+        lock (_discoveryLock)
+        {
+            lock (_defaultInputQueueLock)
+            {
+                if (_inputStops != 0 || IsInputRunning)
+                {
+                    throw new InvalidOperationException("Startup input must be replayed before input starts.");
+                }
+                foreach (var ev in events)
+                {
+                    ArgumentNullException.ThrowIfNull(ev);
+                }
+                foreach (var ev in events)
+                {
+                    _defaultInputQueue.Enqueue(ev);
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Starts the input loop (idempotent).
     /// </summary>
+    /// <remarks>A native input worker that is still stopping completes its cleanup before restarting.</remarks>
     /// <param name="options">Optional input options.</param>
     public void StartInput(TerminalInputOptions? options = null)
     {
         var effectiveOptions = options is null ? CreateDefaultInputOptions() : CopyInputOptions(options);
         NormalizeInputOptions(effectiveOptions);
-        Volatile.Write(ref _inputOptions, CopyInputOptions(effectiveOptions));
-        Backend.StartInput(effectiveOptions);
+        lock (_discoveryLock)
+        {
+            ObjectDisposedException.ThrowIf(_isDisposed, this);
+            if (_inputStops != 0)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _inputOptions, CopyInputOptions(effectiveOptions));
+            var backend = Backend;
+            backend.StartInput(effectiveOptions);
+            if (_discovery is null && Options.Graphics.DiscoverOnInputStart &&
+                !TerminalGraphicsDetector.IsProbingDisabled(Options.Graphics) && backend.IsInputRunning &&
+                backend is ITerminalGraphicsProbeBackend { SupportsVtGraphicsReplies: true })
+            {
+                _discoveryCancellation = new CancellationTokenSource();
+                var token = _discoveryCancellation.Token;
+                _discovery = Task.Run(() => DiscoverCapabilitiesAsync(token));
+            }
+        }
+    }
+
+    internal async ValueTask<TerminalGraphicsProbeResult?> SendGraphicsProbeAsync(
+        ITerminalGraphicsProbeBackend backend, CancellationToken cancellationToken,
+        TerminalProbeKind kind = TerminalProbeKind.Full)
+    {
+        var timeout = Options.Graphics.ProbeTimeout;
+        var start = System.Diagnostics.Stopwatch.GetTimestamp();
+        TimeSpan Remaining() => timeout == Timeout.InfiniteTimeSpan
+            ? timeout : TimeSpan.FromTicks(Math.Max(0, (timeout - System.Diagnostics.Stopwatch.GetElapsedTime(start)).Ticks));
+
+        var coordinator = backend.GraphicsProbeCoordinator;
+        Task ready;
+        long generation;
+        lock (_discoveryLock)
+        {
+            if (_isDisposed || _inputStops != 0 || !Backend.IsInputRunning)
+            {
+                return null;
+            }
+            ready = backend.VtInputReady;
+            generation = coordinator.InputGeneration;
+        }
+
+        try
+        {
+            await ready.WaitAsync(Remaining(), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return null;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
+        var resizeRetries = 0;
+        while (true)
+        {
+            // Keep output acquisition cancellable, including when StopInput is called inside WriteAtomic.
+            var delay = 1;
+            while (!_outputLock.TryEnter())
+            {
+                var remaining = Remaining();
+                if (remaining == TimeSpan.Zero || !coordinator.IsCurrentInput(generation))
+                {
+                    return null;
+                }
+
+                var interval = TimeSpan.FromMilliseconds(delay);
+                if (remaining != Timeout.InfiniteTimeSpan && remaining < interval)
+                {
+                    interval = remaining;
+                }
+                await Task.Delay(interval, cancellationToken).ConfigureAwait(false);
+                delay = Math.Min(delay * 2, 32);
+            }
+
+            Task? conflict;
+            TaskCompletionSource? writing = null;
+            ValueTask<TerminalGraphicsProbeResult?> pending = default;
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var remaining = Remaining();
+                if (timeout != TimeSpan.Zero && remaining == TimeSpan.Zero)
+                {
+                    return null;
+                }
+
+                // Reserve the write before stop can begin. A request waiting
+                // for output must never migrate to a new input session.
+                lock (_discoveryLock)
+                {
+                    if (_isDisposed || _inputStops != 0 || !Backend.IsInputRunning ||
+                        !coordinator.IsCurrentInput(generation) || !ReferenceEquals(ready, backend.VtInputReady))
+                    {
+                        return null;
+                    }
+
+                    remaining = Remaining();
+                    if (timeout != TimeSpan.Zero && remaining == TimeSpan.Zero)
+                    {
+                        return null;
+                    }
+                    conflict = coordinator.GetConflictingRequest(kind);
+                    if (conflict is null)
+                    {
+                        writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _probeWrite = writing;
+                    }
+                }
+
+                if (writing is not null)
+                {
+                    // This call writes synchronously, then returns the independently
+                    // owned reply task. Do not hold the lifecycle lock during I/O.
+                    TerminalSize? geometrySize = kind == TerminalProbeKind.SynchronizedOutput ? null : Backend.GetSize();
+                    if (geometrySize is { } size)
+                    {
+                        coordinator.ObservePixelGeometrySize(size);
+                    }
+                    var geometryVersion = coordinator.PixelGeometryVersion;
+                    pending = coordinator.QuerySupportAsync(backend, remaining, cancellationToken, kind,
+                        reply => UpdateGraphicsCapabilities(reply, geometryVersion, geometrySize));
+                }
+            }
+            finally
+            {
+                if (writing is not null)
+                {
+                    lock (_discoveryLock)
+                    {
+                        _probeWrite = null;
+                        writing.TrySetResult();
+                    }
+                }
+                _outputLock.Exit();
+            }
+
+            if (conflict is null)
+            {
+                var result = await pending.ConfigureAwait(false);
+                var remaining = Remaining();
+                if (kind != TerminalProbeKind.PixelMetrics || result is not { PixelMetrics: null } ||
+                    !coordinator.AwaitingResizedGeometry || remaining == TimeSpan.Zero || resizeRetries >= 3)
+                {
+                    return result;
+                }
+
+                // Retry a temporarily outdated geometry reply without extending
+                // the original timeout or sending another query before DA1.
+                var interval = TimeSpan.FromMilliseconds(25 * ++resizeRetries);
+                if (remaining != Timeout.InfiniteTimeSpan && remaining < interval)
+                {
+                    interval = remaining;
+                }
+                await Task.Delay(interval, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            try
+            {
+                await conflict.WaitAsync(Remaining(), cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return null;
+            }
+        }
+    }
+
+    private async Task DiscoverCapabilitiesAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Graphics.RefreshCapabilitiesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Input initialization failed or discovery was canceled.
+        }
+    }
+
+    private async Task StopDiscoveryAsync()
+    {
+        Task? pending;
+        CancellationTokenSource? cancellation;
+        lock (_discoveryLock)
+        {
+            pending = _discovery;
+            cancellation = _discoveryCancellation;
+            _discovery = null;
+            _discoveryCancellation = null;
+        }
+
+        if (cancellation is not null)
+        {
+            using (cancellation)
+            {
+                await cancellation.CancelAsync().ConfigureAwait(false);
+                await pending!.ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>
     /// Stops the input loop and disposes any input resources (idempotent).
     /// </summary>
+    /// <remarks>Any in-flight probe write completes before input stops. Cancellation may end the wait for the native worker, which remains responsible for cleanup.</remarks>
     /// <param name="cancellationToken">A cancellation token.</param>
     public async Task StopInputAsync(CancellationToken cancellationToken = default)
     {
-        await Backend.StopInputAsync(cancellationToken).ConfigureAwait(false);
-        Volatile.Write(ref _inputOptions, null);
-        lock (_defaultInputQueueLock)
+        Task? writing;
+        lock (_discoveryLock)
         {
-            _defaultInputQueue.Clear();
-            ResetDoubleClickState();
+            _inputStops++;
+            writing = _probeWrite?.Task;
         }
 
-        // Drain any pending events from the backend default stream so subsequent ReadKey/ReadLine
-        // calls don't replay already-processed events (e.g. after consuming via ReadEventsAsync).
-        while (Backend.TryReadEvent(out _))
+        try
         {
+            if (writing is not null)
+            {
+                // Keep the decoder alive until any reserved query has been sent.
+                await writing.ConfigureAwait(false);
+            }
+            try
+            {
+                await StopDiscoveryAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await Backend.StopInputAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            lock (_discoveryLock)
+            {
+                try
+                {
+                    Volatile.Write(ref _inputOptions, null);
+                    lock (_defaultInputQueueLock)
+                    {
+                        _defaultInputQueue.Clear();
+                        ResetDoubleClickState();
+                    }
+
+                    // Drain any remaining default-stream events before allowing another input start.
+                    while (Backend.TryReadEvent(out _))
+                    {
+                    }
+                }
+                finally
+                {
+                    _inputStops--;
+                }
+            }
         }
     }
 
@@ -1989,7 +2417,7 @@ public sealed partial class TerminalInstance : IDisposable
         }
     }
 
-    private static ITerminalBackend CreateDefaultBackend()
+    private ITerminalBackend CreateDefaultBackend()
     {
         if (Console.IsOutputRedirected && VirtualTerminalBackend.TryDetectKnownCapabilities(out var known))
         {
@@ -2003,7 +2431,7 @@ public sealed partial class TerminalInstance : IDisposable
 
         if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
         {
-            return new Backends.UnixTerminalBackend();
+            return new Backends.UnixTerminalBackend(_outputLock);
         }
 
         throw new PlatformNotSupportedException("This platform is not supported by XenoAtom.Terminal.");
@@ -2023,16 +2451,28 @@ public sealed partial class TerminalInstance : IDisposable
     /// </summary>
     public void Dispose()
     {
-        if (_isDisposed)
+        Task? writing;
+        lock (_discoveryLock)
         {
-            return;
+            if (_isDisposed)
+            {
+                return;
+            }
+            _isDisposed = true;
+            writing = _probeWrite?.Task;
         }
-
-        _isDisposed = true;
         Terminal.UntrackStandaloneInstance(this);
+        writing?.GetAwaiter().GetResult();
         try
         {
-            _backend?.Dispose();
+            try
+            {
+                StopDiscoveryAsync().GetAwaiter().GetResult();
+            }
+            finally
+            {
+                _backend?.Dispose();
+            }
         }
         catch
         {

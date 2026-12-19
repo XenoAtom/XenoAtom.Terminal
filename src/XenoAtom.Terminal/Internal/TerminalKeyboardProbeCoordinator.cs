@@ -10,6 +10,8 @@ internal sealed class TerminalKeyboardProbeCoordinator
 {
     private readonly object _sync = new();
     private TaskCompletionSource<int?>? _kittyKeyboardQuery;
+    private int? _flags;
+    private bool _awaitingDa1;
 
     public void BeginKittyKeyboardQuery()
     {
@@ -17,14 +19,31 @@ internal sealed class TerminalKeyboardProbeCoordinator
         {
             _kittyKeyboardQuery?.TrySetCanceled(CancellationToken.None);
             _kittyKeyboardQuery = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _flags = null;
+            _awaitingDa1 = true;
         }
     }
 
-    public void EndKittyKeyboardQuery()
+    public void EndKittyKeyboardQuery(bool sent = true)
     {
         lock (_sync)
         {
             _kittyKeyboardQuery = null;
+            if (!sent)
+            {
+                _awaitingDa1 = false;
+            }
+        }
+    }
+
+    public bool HasObservedKittyKeyboardReply
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _flags.HasValue;
+            }
         }
     }
 
@@ -68,7 +87,15 @@ internal sealed class TerminalKeyboardProbeCoordinator
             return false;
         }
 
-        CompleteKittyKeyboardQuery(token.Parameters.Length > 0 ? Math.Max(0, token.Parameters[0]) : 0);
+        lock (_sync)
+        {
+            // A positive keyboard reply can arrive after the startup deadline.
+            // It still belongs to the original query until that query's DA1.
+            if (_awaitingDa1 && token.Parameters.Length == 1 && VtInputDecoder.HasReportParameters(token))
+            {
+                _flags = token.Parameters[0];
+            }
+        }
         return true;
     }
 
@@ -79,31 +106,17 @@ internal sealed class TerminalKeyboardProbeCoordinator
             return false;
         }
 
-        TaskCompletionSource<int?>? request;
         lock (_sync)
         {
-            request = _kittyKeyboardQuery;
+            if (!_awaitingDa1 || !VtInputDecoder.HasReportParameters(token))
+            {
+                return false;
+            }
+
+            // DA1 is untagged. Drain it even if the keyboard probe has already timed out.
+            _awaitingDa1 = false;
+            _kittyKeyboardQuery?.TrySetResult(_flags);
+            return true;
         }
-
-        if (request is null)
-        {
-            return false;
-        }
-
-        // Primary Device Attributes is sent after the Kitty keyboard query. If it arrives first,
-        // the terminal did not answer the keyboard query and therefore does not support it.
-        CompleteKittyKeyboardQuery(null);
-        return true;
-    }
-
-    private void CompleteKittyKeyboardQuery(int? flags)
-    {
-        TaskCompletionSource<int?>? request;
-        lock (_sync)
-        {
-            request = _kittyKeyboardQuery;
-        }
-
-        request?.TrySetResult(flags);
     }
 }
