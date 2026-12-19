@@ -126,6 +126,45 @@ public class TerminalGraphicsPackageTests
     }
 
     [TestMethod]
+    [DataRow(TerminalImageResamplingQuality.Nearest, 2, 8, false)]
+    [DataRow(TerminalImageResamplingQuality.Linear, 2, 8, true)]
+    [DataRow(TerminalImageResamplingQuality.Medium, 2, 8, true)]
+    [DataRow(TerminalImageResamplingQuality.High, 2, 8, true)]
+    [DataRow(TerminalImageResamplingQuality.Nearest, 8, 3, false)]
+    [DataRow(TerminalImageResamplingQuality.Linear, 8, 3, true)]
+    [DataRow(TerminalImageResamplingQuality.Medium, 8, 3, true)]
+    [DataRow(TerminalImageResamplingQuality.High, 8, 3, true)]
+    public async Task RasterizeAsync_QualitySelectsSampling(TerminalImageResamplingQuality quality, int sourceWidth, int targetWidth, bool blends)
+    {
+        // Alternating black and white columns: only a filtering sampler produces gray pixels.
+        var pixels = new byte[sourceWidth * 4];
+        for (var x = 0; x < sourceWidth; x++)
+        {
+            WritePixel(pixels, sourceWidth, x, 0, x % 2 == 0 ? TerminalImageColor.Black : TerminalImageColor.White);
+        }
+
+        await using var frame = new TerminalImageFrame
+        {
+            Format = TerminalImageFormat.RawRgba32,
+            Data = pixels,
+            PixelWidth = sourceWidth,
+            PixelHeight = 1,
+        };
+
+        await using var raster = await TerminalImageRasterizer.Default.RasterizeAsync(
+            frame,
+            new TerminalRasterizeRequest(new TerminalImageSize(targetWidth, 1), TerminalImageScaleMode.Stretch, PreserveAspectRatio: false, MatteColor: null, quality));
+
+        var hasGray = false;
+        for (var x = 0; x < targetWidth; x++)
+        {
+            hasGray |= raster.GetPixel(x, 0).R is > 0 and < 255;
+        }
+
+        Assert.AreEqual(blends, hasGray);
+    }
+
+    [TestMethod]
     public async Task RasterizeAsync_RawRgbaSameSize_FlattensNonOpaqueTailAfterOpaquePixels()
     {
         var pixels = new byte[12 * 4];

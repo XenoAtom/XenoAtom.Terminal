@@ -337,6 +337,10 @@ await TerminalGraphics.WriteImageAsync(
     });
 ```
 
+`TerminalImageWriteOptions.Quality` selects the filter used when an image is scaled to its target size: `Nearest` keeps hard
+pixel edges and is the fastest, `Linear` interpolates, `Medium` adds mipmaps, and `High` (the default) uses a cubic filter to
+enlarge and mipmaps to reduce. Use `Nearest` for pixel art or when frames are rasterized in real time.
+
 Sixel output is cached by source identity/version, target size, pixel metrics, matte/quality settings, payload chunking, and
 Sixel encoder options. Static images therefore decode, rasterize, palette-map, and produce their Sixel payload once per
 unique request instead of repeating quantization on every redraw. Floyd-Steinberg dithering is disabled by default because

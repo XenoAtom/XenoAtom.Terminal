@@ -53,6 +53,18 @@ public sealed class TerminalImageRasterizer : ITerminalImageRasterizer
             codec.FrameCount <= 0 ? null : codec.FrameCount));
     }
 
+    // Skia takes the filter from the sampling options of the draw call, not from the paint.
+    private static SKSamplingOptions GetSamplingOptions(TerminalImageResamplingQuality quality, SKRect source, SKRect destination) => quality switch
+    {
+        TerminalImageResamplingQuality.Nearest => SKSamplingOptions.Default,
+        TerminalImageResamplingQuality.Linear => new SKSamplingOptions(SKFilterMode.Linear),
+        // A cubic filter reads a 4x4 neighborhood only: it sharpens an enlargement but aliases a reduction,
+        // where averaging through mipmaps is the better filter.
+        TerminalImageResamplingQuality.High when destination.Width >= source.Width && destination.Height >= source.Height
+            => new SKSamplingOptions(SKCubicResampler.Mitchell),
+        _ => new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear),
+    };
+
     /// <inheritdoc />
     public ValueTask<TerminalRasterImage> RasterizeAsync(TerminalImageFrame frame, TerminalRasterizeRequest request, CancellationToken cancellationToken = default)
     {
@@ -91,7 +103,7 @@ public sealed class TerminalImageRasterizer : ITerminalImageRasterizer
             IsDither = request.Quality is TerminalImageResamplingQuality.Medium or TerminalImageResamplingQuality.High,
         };
 
-        canvas.DrawBitmap(sourceBitmap, sourceRect, destinationRect, paint);
+        canvas.DrawBitmap(sourceBitmap, sourceRect, destinationRect, GetSamplingOptions(request.Quality, sourceRect, destinationRect), paint);
         canvas.Flush();
 
         var pixelBytes = CopyBitmapBytes(destinationBitmap);
